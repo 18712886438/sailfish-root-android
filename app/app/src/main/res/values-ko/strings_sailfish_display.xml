@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sfos_shortcut_display_settings">디스플레이 설정</string>
+    <string name="sfos_shortcut_display_settings_long">세일피시 디스플레이 및 제스처</string>
+
+    <string name="sfos_display_title">세일피시 디스플레이 및 제스처</string>
+    <string name="sfos_display_subtitle">펀치홀 안전 영역, 측면 뒤로가기 전환 비율, FPS 오버레이 및 햅틱</string>
+
+    <string name="sfos_section_framing">화면 프레이밍 및 안전 영역</string>
+    <string name="sfos_toggle_fullscreen">전체 화면 에지 투 에지 캔버스</string>
+    <string name="sfos_toggle_avoid_top">상단 카메라 홀 및 상태 표시줄 피하기</string>
+    <string name="sfos_toggle_avoid_bottom">하단 내비게이션 바 피하기</string>
+    <string name="sfos_toggle_square_corners">둥근 화면 모서리 안쪽으로 축소</string>
+    <string name="sfos_toggle_sync_dconf">펀치홀 및 모서리 정보를 Silica에 동기화</string>
+
+    <string name="sfos_section_gestures">측면 뒤로가기 제스처 및 세일피시 스위처</string>
+    <string name="sfos_toggle_block_back">좌우 측면 뒤로가기 제스처 가로채기</string>
+    <string name="sfos_toggle_edge_switcher">측면 뒤로가기로 세일피시 스위처 열기</string>
+    <string name="sfos_gesture_ratio_fmt">측면 제외 비율: 중앙 %1$d%% (상/하단 %2$d%% Android 뒤로가기)</string>
+    <string name="sfos_gesture_ratio_full" formatted="false">측면 제외 비율: 100% (좌우 전체 높이)</string>
+    <string name="sfos_gesture_ratio_off">측면 제외: 꺼짐 (기본 Android 뒤로가기)</string>
+    <string name="sfos_gesture_legend">■ 청록색: 세일피시 스위처/스와이프 영역 (슬라이더 또는 미리보기 드래그)   ■ 호박색: Android 시스템 제스처</string>
+    <string name="sfos_preview_canvas_middle">중앙 %1$d%%</string>
+    <string name="sfos_preview_canvas_sub">세일피시 스위처 영역</string>
+    <string name="sfos_preview_canvas_reserve">상/하단 각 %1$d%%</string>
+    <string name="sfos_preview_canvas_full">전체 높이 가로채기</string>
+    <string name="sfos_preview_canvas_off_title">측면 가로채기 꺼짐</string>
+    <string name="sfos_preview_canvas_off_sub">Android 뒤로가기 활성</string>
+    <string name="sfos_viewport_preview_fmt">뷰포트 미리보기: %1$d × %2$d px (배율 %3$.2fx • %4$s)</string>
+
+    <string name="sfos_section_system">Lipstick 오버레이 및 하드웨어 동작</string>
+    <string name="sfos_toggle_fps_hud">네이티브 Lipstick FPS 오버레이</string>
+    <string name="sfos_toggle_fps_hud_desc">Sailfish Silica 내장 프레임 카운터를 실시간으로 전환합니다</string>
+    <string name="sfos_toggle_auto_rotate">자동 회전</string>
+    <string name="sfos_toggle_haptics">진동 및 햅틱 피드백</string>
+    <string name="sfos_toggle_brightness_sync">세일피시와 화면 밝기 동기화</string>
+    <string name="sfos_toggle_clipboard_sync">창 포커스 시 클립보드 자동 동기화</string>
+
+    <string name="sfos_btn_save">저장 및 적용</string>
+    <string name="sfos_btn_reset">기본값 복원</string>
+    <string name="sfos_saved_toast">디스플레이 설정이 저장 및 적용되었습니다.</string>
+    <string name="sfos_saved_restart_toast">저장됨. 디스플레이 정보가 세일피시에 동기화되었습니다.</string>
+    <string name="sfos_save_failed_toast">설정을 저장하지 못했습니다.</string>
+
+    <string name="sfos_settings_cutout_header">Sailfish 펀치홀 / 둥근 모서리 / 안전 영역</string>
+    <string name="sfos_mode_fullscreen_cutout">전체 화면 + Silica 네이티브 펀치홀/모서리 회피 (권장)</string>
+    <string name="sfos_mode_avoid_top">상단 펀치홀 피하기 (상단 OLED 블랙 바)</string>
+    <string name="sfos_mode_avoid_bottom">하단 제스처 바 피하기 (하단 OLED 블랙 바)</string>
+    <string name="sfos_mode_avoid_both">상하단 모두 피하기 (직각 화면)</string>
+    <string name="sfos_settings_square_corners">직각 크롭 모드 (모서리 반경만큼 여백을 두어 잘림 방지)</string>
+    <string name="sfos_settings_sync_dconf">펀치홀 및 둥근 모서리 정보를 Sailfish Silica dconf에 실시간 동기화</string>
+    <string name="sfos_settings_block_back">측면 시스템 뒤로가기 제스처 차단 (세일피시 엣지 스와이프 보호)</string>
+
+    <string name="sfos_launcher_title">Sailfish OS 5.2 • Droidspaces</string>
+    <string name="sfos_launcher_subtitle">KernelSU Root • 강화된 SCT/Inline LKM • Anland V3 제로카피</string>
+    <string name="sfos_launcher_lkm_header">강화된 커널 모듈 (droidspaces_core.ko)</string>
+    <string name="sfos_launcher_lkm_checking_detail">커널 모듈 및 kCFI 상태 확인 중…</string>
+    <string name="sfos_launcher_sfos_header">Sailfish OS 5.2 컨테이너 (systemd PID 1)</string>
+    <string name="sfos_launcher_sfos_checking_detail">Droidspaces 컨테이너 및 Anland V3 확인 중…</string>
+    <string name="sfos_launcher_badge_checking">확인 중</string>
+    <string name="sfos_launcher_badge_no_root">ROOT 없음</string>
+    <string name="sfos_launcher_badge_unavailable">사용 불가</string>
+    <string name="sfos_launcher_badge_lkm_active">활성 • kCFI ON</string>
+    <string name="sfos_launcher_badge_lkm_not_loaded">미로드</string>
+    <string name="sfos_launcher_badge_running_lipstick">실행 중 • LIPSTICK</string>
+    <string name="sfos_launcher_badge_booting">부팅 중</string>
+    <string name="sfos_launcher_badge_stopped">중지됨</string>
+    <string name="sfos_launcher_badge_no_rootfs">ROOTFS 없음</string>
+    <string name="sfos_launcher_btn_start_enter">Sailfish OS 시작 및 진입</string>
+    <string name="sfos_launcher_btn_enter_fullscreen">Sailfish OS 전체 화면 진입</string>
+    <string name="sfos_launcher_btn_enter_display">화면 열기</string>
+    <string name="sfos_launcher_btn_stop">컨테이너 중지</string>
+    <string name="sfos_launcher_btn_load_lkm">LKM 로드 / 점검</string>
+    <string name="sfos_launcher_btn_self_test">자체 테스트 실행</string>
+    <string name="sfos_launcher_btn_display_settings">디스플레이 및 제스처</string>
+    <string name="sfos_launcher_btn_anland_prefs">Anland 설정</string>
+    <string name="sfos_launcher_console_header">Root 텔레메트리 및 벤치마크 콘솔</string>
+    <string name="sfos_launcher_console_ready">준비 완료. \'Sailfish OS 시작 및 진입\' 또는 \'자체 테스트 실행\'을 누르세요.\n</string>
+    <string name="sfos_launcher_act_booting">Sailfish OS 5.2 부팅 중…</string>
+    <string name="sfos_launcher_act_stopping">Sailfish OS 중지 중…</string>
+    <string name="sfos_launcher_act_loading_lkm">강화된 LKM 로드 및 점검 중…</string>
+    <string name="sfos_launcher_act_running_bench">LKM 기능 및 지연시간 벤치마크 실행 중…</string>
+    <string name="sfos_launcher_toast_sock_not_ready">Anland 소켓이 아직 준비되지 않았습니다 — 로그를 확인하세요</string>
+    <string name="sfos_launcher_toast_not_running">컨테이너가 아직 실행 중이 아닙니다</string>
+    <string name="sfos_launcher_no_root_detail">Root 셸 확인 실패 (KernelSU/Magisk 권한을 허용하세요).</string>
+    <string name="sfos_launcher_lkm_active_fmt">커널: %1$s\n후크: sys_call_table=%2$d | inline=%3$d | kprobe=%4$d\n엄격한 kCFI 유지 (hk_cfi_bypass 없음)</string>
+    <string name="sfos_launcher_lkm_unloaded_fmt">커널: %1$s\n\'LKM 로드 / 점검\' 또는 \'Sailfish OS 시작 및 진입\'을 누르세요.</string>
+    <string name="sfos_launcher_sfos_running_fmt">PID 1 (systemd): %1$s | 브리지: %2$s | Lipstick: %3$s\nGPU / 디스플레이: %4$s\nAnland V3 소켓: %5$s</string>
+    <string name="sfos_launcher_state_up">정상</string>
+    <string name="sfos_launcher_state_starting">시작 중</string>
+    <string name="sfos_launcher_state_pending">(대기 중)</string>
+    <string name="sfos_launcher_sfos_ready_detail">Sailfish OS 5.2.0.22 rootfs 준비 완료. 시작을 눌러 부팅하세요.</string>
+    <string name="sfos_launcher_sfos_missing_detail">/data/local/Droidspaces/Containers/sailfish/rootfs 에서 rootfs를 찾을 수 없습니다</string>
+    <string name="sfos_socket_invalid_toast">신뢰할 수 없는 소켓 경로가 거부되었습니다</string>
+</resources>

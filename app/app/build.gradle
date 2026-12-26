@@ -1,0 +1,62 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.anland.consumer'
+    compileSdk 36
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    defaultConfig {
+        applicationId "org.sailfishos.droidspaces"
+        minSdk 30
+        targetSdk 36
+        versionCode 100
+        versionName "5.2.0.22-droidspaces-anland"
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_STL=c++_static", "-DANLAND_TRACY=OFF"
+            }
+        }
+    }
+
+    ndkVersion "29.0.14206865"
+
+    externalNativeBuild {
+        cmake {
+            path "src/main/jni/CMakeLists.txt"
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    // Extract native libs onto disk so bundled executables (libdroidspaces.so,
+    // libfdhelper.so, libsettopapp.so, libinputgrab.so, liblkmbench.so) are
+    // executable via `su -c` directly from nativeLibraryDir.
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}

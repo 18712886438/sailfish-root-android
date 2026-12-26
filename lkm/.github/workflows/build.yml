@@ -1,0 +1,537 @@
+name: Module Build
+run-name: Module build · KMI ${{ inputs.kmis || 'all' }}${{ inputs.package && ' · packaged' || '' }}${{ inputs.version && format(' · {0}', inputs.version) || '' }}
+
+# Build the loadable modules Droidspaces needs for every supported arm64 GKI KMI
+# and package them into one KernelSU module that selects by KMI.
+#
+# Outputs:
+#     droidspaces_core-<kmi>.ko  devtmpfs + IPv6 NAT + macvlan + pids/cpu/uart_guard components
+#     droidspaces-lkm-arm64-<ver>.zip   the single module package, all KMIs, picked by osrelease at boot
+#     source-<tag>.tar.gz              matching source snapshot (required by GPL-2.0)
+#
+# Builds use the SukiSU-Ultra DDK containers, which carry that KMI's real
+# vmlinux + Module.symvers + matching clang toolchain.
+# Far more reliable than git clone kernel/common + gki_defconfig + modules_prepare,
+# which only yields stub/empty symbol CRCs and makes modpost report unresolved core symbols.
+#
+# Build every loadable module Droidspaces needs for all supported arm64 GKI
+# KMIs and package them into ONE KernelSU module that auto-selects by KMI.
+#
+# Outputs:
+#   droidspaces_core-<kmi>.ko  devtmpfs + IPv6 NAT + macvlan + pids/cpu/uart_guard components
+#   droidspaces-lkm-arm64-<ver>.zip   the only module zip, all KMIs inside,
+#                                    selected at boot from osrelease
+#   source-<tag>.tar.gz              matching source snapshot (GPL-2.0)
+#
+# The build uses SukiSU-Ultra's DDK container, which carries the real
+# vmlinux + Module.symvers + matching clang toolchain for that KMI. That is far
+# more reliable than git clone kernel/common + gki_defconfig + modules_prepare,
+# which only has stub/empty symbol CRCs and makes modpost report unresolved
+# core symbols.
+
+# Reusable build workflow: only compiles, packages and uploads artifacts, **never releases**.
+# Called by ci.yml (push / PR) and release.yml (tags).
+# Use workflow_dispatch to run a build by hand.
+#
+# Reusable build workflow: compile + package + upload artifacts only, it
+# **never publishes**. Called by ci.yml (push / PR) and release.yml (tag).
+# Use workflow_dispatch to run a build by hand.
+on:
+  workflow_call:
+    inputs:
+      kmis:
+        description: 'KMI 列表（逗号分隔），留空=全部 / Comma-separated KMI list, empty = all'
+        required: false
+        type: string
+        default: ''
+      ddk_release:
+        description: 'DDK 镜像 release 标签 / DDK image release tag'
+        required: false
+        type: string
+        default: '20260828'
+      package:
+        description: '是否打包模块 zip 与源码快照（只有发布需要）/ Package the module zip and source snapshot (release only)'
+        required: false
+        type: boolean
+        default: false
+      version:
+        # Written into the package's module.prop. If omitted, the value in the repository is kept,
+        # and then every test build reports the same version, so user logs cannot tell which one is installed.
+        # issue #2 was misdiagnosed because of exactly this.
+        #
+        # Written into the packaged module.prop. When omitted the repo value is
+        # kept, so every test build reports the same version and users cannot
+        # tell installs apart in logs - that derailed issue #2.
+        description: '写进模块包的版本号，例如 v0.1.22-test.10；留空则用 module.prop 里的 / Version written into the package, e.g. v0.1.22-test.10; empty keeps module.prop'
+        required: false
+        type: string
+        default: ''
+  workflow_dispatch:
+    inputs:
+      kmis:
+        description: 'KMI 列表（逗号分隔），留空=全部 / Comma-separated KMI list, empty = all'
+        required: false
+        type: string
+        default: ''
+      ddk_release:
+        description: 'DDK 镜像 release 标签 / DDK image release tag'
+        required: false
+        type: string
+        default: '20260828'
+      # A manual full run usually wants the zip too; this switch only controls packaging,
+      # not releasing: releases always go through release.yml on a tag.
+      #
+      # A manual full run usually wants the zip too; this switch only controls
+      # packaging, never publishing - releases always go through release.yml.
+      package:
+        description: '是否打包模块 zip 与源码快照（只产出 artifact，不发布）/ Package the module zip and source snapshot (artifact only, no publish)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+  DEFAULT_KMIS: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+
+jobs:
+  prepare:
+    name: Resolve build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+      ddk_release: ${{ steps.set.outputs.ddk_release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compute KMI matrix
+        id: set
+        env:
+          REQUESTED: ${{ inputs.kmis }}
+        run: |
+          set -euo pipefail
+          # Both '' and 'all' mean everything. ${REQUESTED:-...} alone cannot handle this,
+          # because the sentinel passed by the caller (full_matrix in ci.yml) must be recognised explicitly.
+          # Both '' and 'all' mean the full matrix. ${REQUESTED:-...} alone is
+          # not enough: the sentinel passed by ci.yml's full_matrix must be
+          # recognized explicitly.
+          case "$REQUESTED" in
+            ''|all|ALL) kmis="$DEFAULT_KMIS" ;;
+            *)          kmis="$REQUESTED" ;;
+          esac
+          json=$(python3 scripts/make_matrix.py "$kmis")
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "ddk_release=${{ inputs.ddk_release }}" >> "$GITHUB_OUTPUT"
+          echo "KMI 列表 / KMI list: $kmis"
+
+  static-check:
+    name: Static checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Run static checks
+        run: sh scripts/ci_static_check.sh
+
+  build:
+    name: Compile ${{ matrix.kmi }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-${{ needs.prepare.outputs.ddk_release }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compile modules
+        env:
+          KMI: ${{ matrix.kmi }}
+          # Keep the unstripped .ko.debug for post-mortem; they go to out/dbg/
+          # and are not packaged (packaging only takes *.ko).
+          #
+          # Keep the unstripped .ko.debug for later analysis; they land in
+          # out/dbg/ and never enter a package (packaging only matches *.ko).
+          LKM_KEEP_DBG: "1"
+        run: |
+          set -uo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          test -d "$KDIR" || { echo "::error::DDK 目录不存在 / DDK dir missing: $KDIR"; ls /opt/ddk/kdir; exit 1; }
+          chmod +x "$GITHUB_WORKSPACE/scripts/build_modules.sh"
+          bash "$GITHUB_WORKSPACE/scripts/build_modules.sh"                "$KMI" "$KDIR" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/out"
+
+      - name: Verify artifacts
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -uo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          OUT="$GITHUB_WORKSPACE/out"
+          FAIL=0
+          for f in "$OUT"/*.ko; do
+            [ -f "$f" ] || continue
+            n=$(basename "$f")
+            echo "=== $n ==="
+            vm=$(modinfo -F vermagic "$f" 2>/dev/null || strings "$f" | grep -m1 'vermagic=' | sed 's/vermagic=//')
+            echo "  vermagic : $vm"
+            echo "  大小 / size: $(du -h "$f" | cut -f1)"
+            # Size gate: debug_info once made single modules 8-10 MB and the package 64.8 MB.
+            # strip_products in build_modules.sh removes it with llvm-strip -g;
+            # above 4 MB means strip did not run, so fail this matrix cell.
+            # Size gate: debug_info once pushed one module to 8-10 MB and the
+            # combined zip to 64.8 MB. strip_products in build_modules.sh
+            # removes it with llvm-strip -g; over 4 MB means strip did not run,
+            # so fail this matrix cell.
+            sz=$(wc -c < "$f")
+            if [ "$sz" -gt 4194304 ]; then
+              echo "  ::error::$n 未 strip / not stripped (${sz} B > 4 MiB), 检查 build_modules.sh 的 strip_products / check strip_products"
+              FAIL=1
+            fi
+            # struct module size: vendor ko files on the device are uniformly 1088 (0x440)
+            # struct module size: vendor .ko on device is always 1088 (0x440)
+            tm=$(readelf -SW "$f" 2>/dev/null | awk '/this_module/{print $6; exit}')
+            if [ -n "$tm" ]; then
+              dec=$((16#$tm))
+              echo "  this_module: 0x$tm = $dec 字节 / bytes"
+              [ "$dec" -eq 1088 ] || echo "  ::warning::与 1088 不同, 设备可能拒绝加载 / differs from 1088, the device may refuse to load"
+            fi
+            # Entry symbols. Check with both nm and objdump: readelf in the DDK container
+            # prints some .ko files differently and grep -w would miss them.
+            # Entry symbol, checked both ways: the DDK readelf formats some .ko
+            # differently and grep -w misses them.
+            has_init=0
+            if llvm-nm "$f" 2>/dev/null | grep -qE ' (T|t) init_module$'; then
+              has_init=1
+            elif readelf -sW "$f" 2>/dev/null | awk '$8=="init_module"{found=1} END{exit !found}'; then
+              has_init=1
+            fi
+            if [ "$has_init" -eq 1 ]; then
+              echo "  init_module: OK"
+            else
+              # Warn only: modpost output may differ on old kernels,
+              # and the artifact already built fine; failing here would misjudge the whole matrix.
+              # Warn only: old modpost output differs, the artifact was already
+              # produced successfully during the build, and failing here would
+              # mark the whole matrix red by mistake.
+              echo "  ::warning::$n 未检测到 init_module 符号 / init_module symbol not detected"
+            fi
+          done
+          exit $FAIL
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ko-${{ matrix.kmi }}
+          path: out/
+          if-no-files-found: warn
+
+  validate:
+    name: Generate validation evidence
+    needs: [prepare, build]
+    # Same gate as package: skipped if the build is cancelled; on failure still record what exists,
+    # so validation.json reflects what was produced, not what should have been.
+    #
+    # Same gate as package: skip when the build was cancelled, but record what
+    # exists even on failure, so validation.json reflects what was actually
+    # produced rather than what should have been.
+    if: always() && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ko-*
+          path: ko-all
+          merge-multiple: true
+
+      - name: Generate validation.json
+        run: |
+          set -euo pipefail
+          python3 scripts/gen_validation.py \
+            --ko-dir ko-all \
+            --out validation.json \
+            --commit "$GITHUB_SHA" \
+            --source-root "$GITHUB_WORKSPACE"
+          cat validation.json
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: droidspaces-lkm-validation
+          path: validation.json
+          if-no-files-found: error
+
+  package:
+    name: Assemble release packages
+    needs: [prepare, build, validate]
+    # CI only needs the ko-* artifacts for the summary, not the module zip or source snapshot;
+    # packaging happens only at release, saving one compression on the CI critical path.
+    #
+    # CI only aggregates the ko-* artifacts and needs neither the module zip
+    # nor the source snapshot; packaging runs on releases only and saves one
+    # compression off the CI critical path.
+    if: always() && needs.build.result != 'cancelled' && inputs.package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ko-*
+          path: ko-all
+          merge-multiple: true
+
+      - name: Download validation evidence
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: droidspaces-lkm-validation
+          path: dist
+
+      - name: Stage artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ -d ko-all ]; then
+            find ko-all -name '*.ko' -exec cp -v {} dist/ \;
+            # The symbol dependency list (generated by build_modules.sh) must go into dist too,
+            # or the module package lacks it: see the kernel export check in module/action.sh
+            # The symbol dependency lists (built by build_modules.sh) go into
+            # dist too, otherwise the module zip lacks them - see the kernel
+            # export check in module/action.sh.
+            find ko-all -name 'symcheck-*.txt' -exec cp -v {} dist/ \; || true
+          else
+            echo "::warning::没有下载到任何 ko / no .ko downloaded"
+          fi
+          echo "=== dist ==="
+          ls -lh dist/ || true
+
+      - name: Create source snapshot (GPL-2.0)
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/src
+          mkdir -p /tmp/src
+          # 1) lkm4ctr sources are vendored in this repo
+          # 2) everything in this repository (build scripts, patches, docs, update.json)
+          # 2) everything in this repo (build scripts, patches, docs, update.json)
+          tar cf - --exclude=.git --exclude=dist --exclude=out . | ( cd /tmp/src && tar xf - )
+          tar czf dist/source-$(date +%Y%m%d).tar.gz -C /tmp/src .
+          ls -lh dist/source-*.tar.gz
+
+      - name: Assemble KernelSU module package
+        run: |
+          set -euo pipefail
+          command -v zip >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zip unzip; }
+
+          STAGE="$RUNNER_TEMP/ksu"
+          rm -rf "$STAGE"; mkdir -p "$STAGE/ko"
+
+          # All .ko files go into one package; vkms is not loaded by default and installation
+          # on non-Mali platforms (e.g. Qualcomm) skips it.
+          #
+          # Every .ko goes into one package; vkms is not loaded by default and
+          # the installer skips it on non-Mali platforms (e.g. Qualcomm).
+          cp dist/*.ko "$STAGE/ko/"
+          # The symbol list ships with the ko files: action.sh and service.sh use it to check
+          # __ksymtab_ in /proc/kallsyms and report which symbols this kernel lacks
+          # The symbol lists ship next to the .ko: action.sh and service.sh use
+          # them to scan /proc/kallsyms' __ksymtab_ and report exactly which
+          # symbols this kernel is missing.
+          cp dist/symcheck-*.txt "$STAGE/ko/" 2>/dev/null || echo "::warning::没有 symcheck 清单 / no symcheck lists"
+          cp module/module.prop module/customize.sh module/post-fs-data.sh module/service.sh \
+          module/uninstall.sh module/action.sh module/boot-completed.sh module/i18n.sh \
+          module/kmi.sh module/ko.sh "$STAGE/"
+          # default display-route config
+          cp module/route "$STAGE/route"
+          # Verification evidence ships with the package: users can check binary hashes and the source commit.
+          # Validation evidence ships too: from the zip alone a user can check
+          # the binary hashes against the producing commit.
+          cp dist/validation.json "$STAGE/" 2>/dev/null || echo "::warning::没有 validation.json / no validation.json"
+          chmod 755 "$STAGE"/*.sh
+          sed -i 's/\r$//' "$STAGE"/*.sh "$STAGE/module.prop" "$STAGE"/ko/symcheck-*.txt 2>/dev/null || true
+          # Write this build's version into module.prop.
+          # Otherwise every test build reports the fixed version in the repository and user logs
+          # cannot tell which one is installed; the issue #2 investigation went astray this way.
+          #
+          # Write this build's version into module.prop. Otherwise every test
+          # build reports the repo's fixed version and users cannot tell
+          # installs apart in logs - that derailed issue #2.
+          if [ -n "${{ inputs.version }}" ]; then
+            v="${{ inputs.version }}"
+            sed -i "s|^version=.*|version=$v|" "$STAGE/module.prop"
+            # versionCode must fit in int32.
+            #
+            # KernelSU's Module.kt declares versionCode as Int and Downloader.kt
+            # parses it with .toInt(); above Integer.MAX_VALUE (2147483647) Kotlin
+            # throws NumberFormatException and the update check fails entirely, which shows up as
+            # "updates never arrive".
+            #
+            # So %Y%m%d%H%M cannot be used (12 digits, about 200 billion, 94 times too big).
+            # Use YYYYMMDD + a 2-digit sequence within the day:
+            #     seq = hour*4 + minute/15  -> 00..95, 4 slots per hour, 96 per day
+            #     2026111700 .. 2026111795, maximum 2,026,117,995 < 2,147,483,647
+            # No overflow until the year 2147.
+            #
+            # Compute once and save to dist/version-code.txt: release.yml uses that
+            # file to write exactly the same value into update.json.
+            #
+            # versionCode must fit in int32. KernelSU's Module.kt declares it
+            # as Int and Downloader.kt parses with .toInt(); above
+            # Integer.MAX_VALUE (2147483647) Kotlin throws
+            # NumberFormatException and the update check fails entirely -
+            # users never see an update. So %Y%m%d%H%M (12 digits,
+            # ~2.026e11, 94x too large) is out. Use YYYYMMDD plus a 2-digit
+            # daily slot: seq = hour*4 + minute/15 -> 00..95 (4 slots/hour,
+            # 96/day), max 2,026,117,995 < 2,147,483,647, safe until 2147.
+            # Compute once and persist to dist/version-code.txt: release.yml
+            # reads it to put the exact same value into update.json.
+            VC=$(( $(date +%Y%m%d) * 100 + $(date +%H) * 4 + $(date +%M) / 15 ))
+            if [ "$VC" -gt 2147483647 ]; then
+              echo "::error::versionCode $VC 超出 int32，KernelSU 将无法解析 / exceeds int32, KernelSU cannot parse it"
+              exit 1
+            fi
+            sed -i "s|^versionCode=.*|versionCode=$VC|" "$STAGE/module.prop"
+            echo "$VC" > "$GITHUB_WORKSPACE/dist/version-code.txt"
+            echo "$v"  > "$GITHUB_WORKSPACE/dist/version-name.txt"
+            echo "=== module.prop ==="
+            cat "$STAGE/module.prop"
+            echo "versionCode for update.json: $(cat "$GITHUB_WORKSPACE/dist/version-code.txt")"
+          else
+            echo "::warning::没有传 version，模块包会沿用 module.prop 里的固定版本号 / no version passed, the package keeps module.prop's fixed version"
+          fi
+
+          # Put the version in the file name.
+          #
+          # It used to be droidspaces-lkm-arm64.zip every time; after a few downloads
+          # the local copies all had one name, only told apart by (1)(2) suffixes.
+          # Same on the release page: two releases had identical asset names.
+          #
+          # The filename carries the version. The old fixed name made every
+          # downloaded version look identical locally (browsers just add
+          # (1)(2)) and gave two releases identical asset names.
+          #
+          # Keep the old name when no version is passed (the compile-only path of ci.yml).
+          # Without a version the old name stays (the compile-only CI path).
+          VERSUF=""
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSUF="-${{ inputs.version }}"
+          fi
+          echo "包名后缀 / name suffix: [${VERSUF}]"
+
+          # Size limits: each per-KMI **zip** <= 2 MB, combined package <= 15 MB.
+          # Unstripped or stray dbg copies fail here instead of being found later.
+          # The uncompressed .ko total is printed for reference only (9 modules, about 2.7-3.6 MB/KMI).
+          #
+          # Size gates: one KMI's compressed package ≤ 2 MB, the combined
+          # package ≤ 15 MB. The uncompressed .ko total is printed for
+          # reference only (nine modules are ~2.7-3.6 MB per KMI).
+          declare -A per_kmi=()
+          for _ko in "$STAGE"/ko/*.ko; do
+            [ -f "$_ko" ] || continue
+            _kmi=$(basename "$_ko" | sed -E 's/^.*-(android[0-9]+-[0-9.]+)\.ko$/\1/')
+            per_kmi[$_kmi]=$(( ${per_kmi[$_kmi]:-0} + $(wc -c < "$_ko") ))
+          done
+          _fail=0
+          for _kmi in "${!per_kmi[@]}"; do
+            _tmpz="$RUNNER_TEMP/kmi-$_kmi.zip"
+            zip -qr1 "$_tmpz" -j "$STAGE"/ko/*-"$_kmi".ko
+            _zsz=$(wc -c < "$_tmpz")
+            printf '  %-22s raw %8d B  zip %8d B\n' "$_kmi" "${per_kmi[$_kmi]}" "$_zsz"
+            if [ "$_zsz" -gt 2097152 ]; then
+              echo "::error::$_kmi 的单 KMI 包 $_zsz B 超过 2 MB 门槛 / exceeds the 2 MB gate"
+              _fail=1
+            fi
+          done
+          [ "$_fail" -eq 0 ] || exit 1
+
+          # Main package: all KMIs combined, picked by osrelease at boot.
+          #
+          # The main package: one combined package for every KMI, selected at
+          # boot from osrelease.
+          MAIN_ZIP="$GITHUB_WORKSPACE/dist/droidspaces-lkm-arm64${VERSUF}.zip"
+          ( cd "$STAGE" && zip -qr1 "$MAIN_ZIP" . )
+          echo "=== 主包内容 / main package contents ==="
+          unzip -l "$MAIN_ZIP"
+
+          # Also one all-KMI zip per module, for people who insmod by hand
+          # without the KernelSU module. They go into dist like the main package and release.yml uploads them.
+          #
+          # One all-KMI zip per module for manual insmod users. They land in
+          # dist like the main package and release.yml uploads them too.
+          for _m in droidspaces_core mali_nsfix vkms; do
+            _mz="$GITHUB_WORKSPACE/dist/${_m}-arm64${VERSUF}.zip"
+            ( cd "$STAGE/ko" && zip -qr1 "$_mz" ${_m}-*.ko )
+            echo "=== ${_m} (all KMIs) ==="
+            unzip -l "$_mz" | tail -2
+          done
+
+          _msz=$(wc -c < "$MAIN_ZIP")
+          echo "main package: $_msz B"
+          if [ "$_msz" -gt 15728640 ]; then
+            echo "::error::合并包 $_msz B 超过 15 MB 门槛 / exceeds the 15 MB gate"
+            exit 1
+          fi
+
+          echo "=== 最终 dist / final dist ==="
+          ls -lh dist/
+
+      # Final outputs are split into per-module artifacts; droidspaces-lkm-dist no longer exists.
+      # Metadata and source snapshot get their own artifact; the main one holds only the installable zip.
+      #
+      # One artifact per module instead of droidspaces-lkm-dist. Metadata and
+      # the source snapshot live in their own artifact; the main one holds only
+      # the installable zip.
+      - name: Upload droidspaces-lkm-arm64
+        uses: actions/upload-artifact@v7
+        with:
+          name: droidspaces-lkm-arm64
+          # The staged KernelSU module itself, not a zip around it: the
+          # artifact download is already an installable module package.
+          path: ${{ runner.temp }}/ksu/
+          if-no-files-found: error
+
+      - name: Upload source and metadata
+        uses: actions/upload-artifact@v7
+        with:
+          name: droidspaces-lkm-source
+          path: |
+            dist/source-*.tar.gz
+            dist/validation.json
+            dist/version-code.txt
+            dist/version-name.txt
+          if-no-files-found: error
+
+      - name: Upload droidspaces_core
+        uses: actions/upload-artifact@v7
+        with:
+          name: droidspaces_core
+          path: dist/droidspaces_core-*.zip
+          if-no-files-found: error
+
+      - name: Upload mali_nsfix
+        uses: actions/upload-artifact@v7
+        with:
+          name: mali_nsfix
+          path: dist/mali_nsfix-*.zip
+          if-no-files-found: error
+
+      - name: Upload vkms
+        uses: actions/upload-artifact@v7
+        with:
+          name: vkms
+          path: dist/vkms-*.zip
+          if-no-files-found: error

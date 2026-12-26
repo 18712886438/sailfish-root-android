@@ -1,0 +1,209 @@
+name: Release
+run-name: Release ${{ inputs.tag || github.ref_name }}
+
+# Real release: only a tag gets here.
+#
+# At this stage **only pre-releases** are published (GitHub's Pre-release flag), since there is no
+# release that has passed full hardware regression yet. Once one is ready, remove --prerelease
+# from the gh release create below.
+#
+# Difference from ci.yml: ci only verifies the build and keeps artifacts; this creates a GitHub
+# Release and uploads the .ko files, module zips and source snapshot.
+#
+# Real release: only a tag reaches this workflow.
+#
+# For now it publishes **pre-releases only** (the GitHub Pre-release flag),
+# because no build has passed a full on-device regression yet. Once a stable
+# build exists, drop --prerelease from the gh release create call below.
+#
+# Difference from ci.yml: CI only compiles and keeps artifacts; this creates a
+# GitHub Release and uploads the .ko files / module zip / source snapshot.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag，例如 v0.1.0 / Tag to publish, e.g. v0.1.0'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build release artifacts
+    uses: ./.github/workflows/build.yml
+    with:
+      package: true
+      # Write the tag into the package's module.prop, otherwise every version reports the same fixed number
+      # and user logs cannot tell the builds apart (issue #2 was misled this way)
+      # Write the tag into the packaged module.prop; otherwise every version
+      # reports the same fixed number and users cannot tell builds apart in
+      # logs (that is how issue #2 was misled).
+      version: ${{ inputs.tag || github.ref_name }}
+
+  publish:
+    name: Publish GitHub release
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download the module package
+        # The main artifact is the packaged module directory (module.prop, scripts, ko/),
+        # not an outer zip; it is zipped again below under the release tag, ready to flash.
+        #
+        # The main artifact is the packaged module directory (module.prop,
+        # scripts, ko/), not a zip around it; the next step zips it for release.
+        uses: actions/download-artifact@v8
+        with:
+          name: droidspaces-lkm-arm64
+          path: pkg
+
+      - name: Download source and metadata
+        uses: actions/download-artifact@v8
+        with:
+          name: droidspaces-lkm-source
+          path: dist
+
+      - name: Build the module zip
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          ( cd pkg && zip -qr1 "$GITHUB_WORKSPACE/dist/droidspaces-lkm-arm64-${TAG}.zip" . )
+          ls -lh dist/
+
+      - name: List release assets
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          compgen -G "dist/*.zip" > /dev/null || { echo "::error::没有模块包 / no module zip"; exit 1; }
+
+      - name: Create pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          sh scripts/release_notes.sh dist > notes.md
+          cat notes.md
+
+          # --prerelease is mandatory at this stage: no release has passed full hardware
+          # regression, so every release can only be a preview.
+          # The title is just the tag (as in zram-lkm): KernelSU's update dialog shows the changelog from
+          # update.json and the Release title plays no part, so keep it short.
+          #
+          # --prerelease is required for now: no build has passed a full
+          # on-device regression, so every release is a preview. The title is
+          # just the tag (same as zram-lkm): the KernelSU popup reads
+          # update.json's changelog, the Release title plays no part in update
+          # detection, so keep it short.
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --prerelease \
+            --notes-file notes.md \
+            dist/droidspaces-lkm-arm64*.zip dist/source-*.tar.gz
+
+  # ---------------------------------------------------------------------------
+  # After release, sync update.json and docs/CHANGELOG-latest.md
+  #
+  # These two are what KernelSU's update dialog actually reads (it ignores the GitHub Release body):
+  #     versionCode in update.json decides whether to offer an update
+  #     changelog in update.json decides what the dialog shows
+  #
+  # Manual maintenance went wrong twice:
+  #     1. versionCode written with 10 digits (2026111700) while the package had 12 (202611170004).
+  #           Numerically 2 billion < 202 billion, so KernelSU always saw "up to date" and users got nothing.
+  #     2. changelog pointed at the whole CHANGELOG.md (64 KB of history), a wall of text in the dialog.
+  #
+  # So versionCode now comes from the build output (dist/version-code.txt, written by build.yml
+  # when packaging, identical to the one inside) and the current section is cut from the CHANGELOG.
+  #
+  # The commit carries [skip ci] to avoid triggering another CI run.
+  #
+  # Sync update.json and docs/CHANGELOG-latest.md after publishing.
+  #
+  # Those two files are what the KernelSU update popup actually reads (it
+  # ignores the GitHub Release body):
+  #   update.json versionCode decides whether an update is offered
+  #   update.json changelog   decides what the popup shows
+  #
+  # Hand maintenance failed twice:
+  #   1. versionCode written with 10 digits (2026111700) while the package had
+  #      12 (202611170004). Numerically 2.0e9 < 2.026e11, so KernelSU always
+  #      considered itself up to date and users never saw the update.
+  #   2. changelog pointed at the whole CHANGELOG.md (64 KB of history) - a wall
+  #      of text in the popup.
+  #
+  # So versionCode now comes from the build output (dist/version-code.txt,
+  # written by build.yml while packaging, identical to the package) and the
+  # changelog is the current version's section cut out of the CHANGELOG.
+  #
+  # The commit carries [skip ci] so it does not trigger another CI run.
+  # ---------------------------------------------------------------------------
+  publish-meta:
+    name: Update release metadata
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout master
+        uses: actions/checkout@v6
+        with:
+          ref: master
+
+      - name: Download source and metadata
+        uses: actions/download-artifact@v8
+        with:
+          name: droidspaces-lkm-source
+          path: dist
+
+      - name: Generate update.json and CHANGELOG-latest.md
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag: $TAG"
+          test -f dist/version-code.txt || {
+            echo "::error::dist/version-code.txt 缺失 —— build.yml 的打包步骤没写它，"
+            echo "::error::dist/version-code.txt missing - the build.yml package step did not write it,"
+            echo "::error::无法保证 update.json 与包内 versionCode 一致"
+            echo "::error::so update.json cannot be guaranteed to match the package versionCode"
+            exit 1
+          }
+          python3 scripts/gen_release_meta.py --version "$TAG" --dist dist
+
+      - name: Commit metadata
+        run: |
+          set -euo pipefail
+          export GIT_AUTHOR_NAME="misaka5202"
+          export GIT_AUTHOR_EMAIL="misaka5202@gmail.com"
+          export GIT_COMMITTER_NAME="misaka5202"
+          export GIT_COMMITTER_EMAIL="misaka5202@gmail.com"
+          git add docs/CHANGELOG-latest.md update.json
+          if git diff --cached --quiet; then
+            echo "元数据无变化，跳过提交 / metadata unchanged, skipping commit"
+          else
+            git commit -m "release: 同步 update.json 与 CHANGELOG-latest.md [skip ci]"
+            git push
+            echo "已推送 / pushed"
+          fi

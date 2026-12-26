@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/ic_sailfish_display_settings"
+        android:shortcutId="sailfish_display_settings"
+        android:shortcutLongLabel="@string/sfos_shortcut_display_settings_long"
+        android:shortcutShortLabel="@string/sfos_shortcut_display_settings">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.anland.consumer.SailfishDisplaySettingsActivity"
+            android:targetPackage="org.sailfishos.droidspaces" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_preferences"
+        android:shortcutId="settings"
+        android:shortcutLongLabel="@string/settings_short_label"
+        android:shortcutShortLabel="@string/settings_short_label">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="com.anland.consumer.SettingsActivity"
+            android:targetPackage="org.sailfishos.droidspaces" />
+    </shortcut>
+</shortcuts>

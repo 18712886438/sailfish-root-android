@@ -1,0 +1,821 @@
+#!/bin/sh
+# sfos-gpu-probe - Boot-time ARM64 GPU hardware probe, pixel-readback self-test,
+# cache manager, and safe Adreno (Turnip+ANGLE) / Mali (PanVK-kbase+ANGLE) /
+# software (llvmpipe) configurator for Sailfish OS 5.2 Droidspaces containers.
+#
+# Usage:
+#   sfos-gpu-probe                 Run cached or fresh probe and configure GPU stack
+#   sfos-gpu-probe --reprobe       Ignore cache and re-run sfos-gpucheck pixel readback
+#   sfos-gpu-probe --software      Force safe stock Sailfish Mesa 24.1 llvmpipe fallback
+#   sfos-gpu-probe --turnip-only   Enable Adreno Turnip+Zink on bridge/Lipstick only (llvmpipe child apps)
+#   sfos-gpu-probe --status        Print active GPU status JSON
+set -eu
+
+GPU_OPT="/opt/sfos-gpu"
+TURNIP_OPT="/opt/turnip"
+CACHE_DIR="/var/cache/sfos-gpucheck"
+CACHE_FILE="$CACHE_DIR/probe.cache"
+RUN_DIR="/run/sfos-gpu"
+RUN_MODE_FILE="$RUN_DIR/gpu_mode.env"
+MESA_ROOT_CACHE="$RUN_DIR/mesa-cache-root"
+ICD_DIR="/usr/share/vulkan/icd.d"
+ACTIVE_ICD="$ICD_DIR/sfos-active-icd.json"
+LD_ANGLE_CONF="/etc/ld.so.conf.d/10-sfos-gpu-angle.conf"
+LD_DEPS_CONF="/etc/ld.so.conf.d/11-sfos-gpu-deps.conf"
+NEMO_GPU_ENV="/var/lib/environment/nemo/91-sfos-gpu.conf"
+PRELOAD_FILE="/etc/ld.so.preload"
+BROWSER_PREFS="/usr/share/sailfish-browser/data/prefs.js"
+GPUCHECK_BIN="$GPU_OPT/bin/sfos-gpucheck"
+KBASE_SHIM="$GPU_OPT/lib/libsfoskbase.so"
+ALPHA_SHIM="$GPU_OPT/lib/liblipstick-shm-alpha.so"
+WAYLAND_PARENT="/usr/local/lib/libwayland-parent.so"
+TVA_SHIM="$TURNIP_OPT/lib/aarch64-linux-gnu/libtva_drm_shim_wayland.so"
+TURNIP_ICD_LIB="$TURNIP_OPT/lib/aarch64-linux-gnu/libvulkan_freedreno.so"
+TURNIP_EGL_LIB="$TURNIP_OPT/lib/aarch64-linux-gnu/libEGL_mesa.so.0"
+PANVK_ICD_LIB="$GPU_OPT/icd/libvulkan_panfrost.so"
+
+SFOS_GPU_MODE="${SFOS_GPU_MODE:-auto}"
+SFOS_GPU_CHILD_ANGLE="${SFOS_GPU_CHILD_ANGLE:-1}"
+SFOS_GPU_GECKO_WEBRENDER="${SFOS_GPU_GECKO_WEBRENDER:-1}"
+SFOS_GPU_FORCE_REPROBE="${SFOS_GPU_FORCE_REPROBE:-0}"
+
+strip_kv_quotes() {
+    local v="$1"
+    v="$(printf '%s' "$v" | tr -d '\r')"
+    case "$v" in
+        \'*\') v="${v#\'}" ; v="${v%\'}" ;;
+        \"*\") v="${v#\"}" ; v="${v%\"}" ;;
+    esac
+    printf '%s' "$v"
+}
+
+# Strict non-eval key=value parser for container-private override files
+# (NEVER uses `.` / `source`, and NEVER reads untrusted /run/sfos-bridge files).
+load_gpu_override_file() {
+    local file="$1"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    while IFS='=' read -r raw_key raw_val || [ -n "$raw_key" ]; do
+        raw_key="$(printf '%s' "$raw_key" | tr -d ' \t\r')"
+        case "$raw_key" in
+            ""|\#*) continue ;;
+        esac
+        raw_val="$(strip_kv_quotes "$raw_val")"
+        case "$raw_key" in
+            SFOS_GPU_MODE)
+                case "$raw_val" in
+                    auto|angle|turnip-only|panvk|software) SFOS_GPU_MODE="$raw_val" ;;
+                esac
+                ;;
+            SFOS_GPU_CHILD_ANGLE)
+                case "$raw_val" in
+                    0|1) SFOS_GPU_CHILD_ANGLE="$raw_val" ;;
+                esac
+                ;;
+            SFOS_GPU_GECKO_WEBRENDER)
+                case "$raw_val" in
+                    0|1) SFOS_GPU_GECKO_WEBRENDER="$raw_val" ;;
+                esac
+                ;;
+            SFOS_GPU_FORCE_REPROBE)
+                case "$raw_val" in
+                    0|1) SFOS_GPU_FORCE_REPROBE="$raw_val" ;;
+                esac
+                ;;
+        esac
+    done < "$file"
+}
+
+load_status_file() {
+    local file="$1"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    while IFS='=' read -r raw_key raw_val || [ -n "$raw_key" ]; do
+        raw_key="$(printf '%s' "$raw_key" | tr -d ' \t\r')"
+        case "$raw_key" in
+            ""|\#*) continue ;;
+        esac
+        raw_val="$(strip_kv_quotes "$raw_val")"
+        case "$raw_key" in
+            DRIVER)        DRIVER="$raw_val" ;;
+            DEVICE_NAME)   DEVICE_NAME="$raw_val" ;;
+            MODE)          MODE="$raw_val" ;;
+            CHILD_ANGLE)   CHILD_ANGLE="$raw_val" ;;
+            BRIDGE_TIER)   BRIDGE_TIER="$raw_val" ;;
+            LIPSTICK_TIER) LIPSTICK_TIER="$raw_val" ;;
+            CACHED)        CACHED="$raw_val" ;;
+            REASON)        REASON="$raw_val" ;;
+        esac
+    done < "$file"
+}
+
+load_cache_file() {
+    local file="$1"
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    while IFS='=' read -r raw_key raw_val || [ -n "$raw_key" ]; do
+        raw_key="$(printf '%s' "$raw_key" | tr -d ' \t\r')"
+        case "$raw_key" in
+            ""|\#*) continue ;;
+        esac
+        raw_val="$(strip_kv_quotes "$raw_val")"
+        case "$raw_key" in
+            C_FP)     C_FP="$raw_val" ;;
+            C_DRV)    C_DRV="$raw_val" ;;
+            C_DEV)    C_DEV="$raw_val" ;;
+            C_ANGLE)  C_ANGLE="$raw_val" ;;
+            C_REASON) C_REASON="$raw_val" ;;
+        esac
+    done < "$file"
+    return 0
+}
+
+# Load optional persistent / container-private runtime overrides
+load_gpu_override_file "/etc/sfos-gpu.conf"
+load_gpu_override_file "$RUN_MODE_FILE"
+
+ACTION="apply"
+for arg in "$@"; do
+    case "$arg" in
+        --reprobe)     SFOS_GPU_FORCE_REPROBE=1 ;;
+        --software)    SFOS_GPU_MODE="software" ;;
+        --turnip-only) SFOS_GPU_MODE="turnip-only"; SFOS_GPU_CHILD_ANGLE=0 ;;
+        --angle)       SFOS_GPU_MODE="angle"; SFOS_GPU_CHILD_ANGLE=1 ;;
+        --status)      ACTION="status" ;;
+        -h|--help)
+            echo "Usage: $0 [--reprobe|--software|--turnip-only|--angle|--status]"
+            exit 0
+            ;;
+    esac
+done
+
+log() {
+    echo "sfos-gpu-probe: $*" >&2
+}
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+if [ "$ACTION" = "status" ]; then
+    DRIVER="software"
+    DEVICE_NAME=""
+    MODE="software"
+    CHILD_ANGLE="0"
+    BRIDGE_TIER="MMAP_NEON"
+    LIPSTICK_TIER="llvmpipe"
+    CACHED="0"
+    REASON="not-probed"
+    load_status_file "$RUN_DIR/status.env"
+    printf '{"driver":"%s","device":"%s","mode":"%s","child_angle":%s,"bridge_tier":"%s","lipstick_tier":"%s","cached":%s,"reason":"%s"}\n' \
+        "$(json_escape "$DRIVER")" \
+        "$(json_escape "$DEVICE_NAME")" \
+        "$(json_escape "$MODE")" \
+        "$([ "$CHILD_ANGLE" = "1" ] && echo true || echo false)" \
+        "$(json_escape "$BRIDGE_TIER")" \
+        "$(json_escape "$LIPSTICK_TIER")" \
+        "$([ "$CACHED" = "1" ] && echo true || echo false)" \
+        "$(json_escape "$REASON")"
+    exit 0
+fi
+
+# Ensure container-private runtime & cache directories with strict ownership/modes
+mkdir -p "$CACHE_DIR" "$RUN_DIR" "$MESA_ROOT_CACHE" "$ICD_DIR" /var/lib/environment/nemo /etc/ld.so.conf.d
+chown -h 0:0 "$RUN_DIR" "$MESA_ROOT_CACHE" 2>/dev/null || true
+chmod 0755 "$CACHE_DIR" "$RUN_DIR" "$ICD_DIR" 2>/dev/null || true
+chmod 0700 "$MESA_ROOT_CACHE" 2>/dev/null || true
+[ -d "$TURNIP_OPT" ] && chmod 0755 "$TURNIP_OPT" "$TURNIP_OPT/lib" "$TURNIP_OPT/lib/aarch64-linux-gnu" 2>/dev/null || true
+[ -d "$GPU_OPT" ] && chmod 0755 "$GPU_OPT" "$GPU_OPT/angle" "$GPU_OPT/angle/lib" "$GPU_OPT/deps" "$GPU_OPT/deps/lib" "$GPU_OPT/icd" "$GPU_OPT/lib" "$GPU_OPT/bin" 2>/dev/null || true
+
+# Electron ANGLE libGLESv2.so dlopens libvulkan.so[.1] strictly from its own directory
+if [ -d "$GPU_OPT/angle/lib" ] && [ -e "$GPU_OPT/deps/lib/libvulkan.so.1" ]; then
+    [ -e "$GPU_OPT/angle/lib/libvulkan.so.1" ] || ln -sfn ../../deps/lib/libvulkan.so.1 "$GPU_OPT/angle/lib/libvulkan.so.1" 2>/dev/null || true
+    [ -e "$GPU_OPT/angle/lib/libvulkan.so" ] || ln -sfn libvulkan.so.1 "$GPU_OPT/angle/lib/libvulkan.so" 2>/dev/null || true
+fi
+if [ -d /home/defaultuser ] && [ ! -L /home/defaultuser ]; then
+    if [ ! -L /home/defaultuser/.cache ]; then
+        mkdir -p /home/defaultuser/.cache
+        chown -h 100000:100000 /home/defaultuser/.cache 2>/dev/null || true
+        if [ ! -L /home/defaultuser/.cache/mesa_shader_cache ]; then
+            mkdir -p /home/defaultuser/.cache/mesa_shader_cache
+            chown -h 100000:100000 /home/defaultuser/.cache/mesa_shader_cache 2>/dev/null || true
+        fi
+    fi
+fi
+# Ensure non-root defaultuser can access exposed Android GPU device nodes (following symlinks via stat -L)
+for dev in /dev/kgsl* /dev/mali*; do
+    [ -e "$dev" ] || continue
+    if [ "$(stat -Lc '%F' "$dev" 2>/dev/null || true)" = "character special file" ]; then
+        chmod 0666 "$dev" 2>/dev/null || true
+    fi
+done
+
+is_char_dev() {
+    [ -e "$1" ] && [ "$(stat -Lc '%F' "$1" 2>/dev/null || true)" = "character special file" ]
+}
+
+file_sig() {
+    if [ -e "$1" ]; then
+        stat -Lc '%s:%Y' "$1" 2>/dev/null || echo "present"
+    else
+        echo "absent"
+    fi
+}
+
+dev_glob_sig() {
+    local prefix="$1"
+    local acc=""
+    local d st
+    for d in ${prefix}*; do
+        [ -e "$d" ] || continue
+        st="$(stat -Lc '%F:%t:%T' "$d" 2>/dev/null || true)"
+        case "$st" in
+            "character special file:"*)
+                acc="${acc}${d##*/}=${st#character special file:};"
+                ;;
+        esac
+    done
+    [ -n "$acc" ] && printf '%s' "$acc" || printf 'none'
+}
+
+compute_fingerprint() {
+    local krel dev_soc dev_model nsfix
+    krel="$(uname -r 2>/dev/null || echo unknown)"
+    dev_soc=""
+    dev_model=""
+    if [ -f /etc/hw-release ] && [ ! -L /etc/hw-release ]; then
+        dev_model="$(awk -F= '/^MER_HA_DEVICE=/ {print $2; exit}' /etc/hw-release 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+        dev_soc="$(awk -F= '/^VERSION=/ {print $2; exit}' /etc/hw-release 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+    elif [ -f /run/sfos-bridge/device_info.env ] && [ ! -L /run/sfos-bridge/device_info.env ]; then
+        dev_soc="$(awk -F= '/^DEVICE_SOC=/ {print $2; exit}' /run/sfos-bridge/device_info.env 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+        dev_model="$(awk -F= '/^DEVICE_MODEL=/ {print $2; exit}' /run/sfos-bridge/device_info.env 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+    fi
+    nsfix="0"
+    [ -d /sys/module/mali_nsfix ] && nsfix="1"
+    printf 'v3|mode=%s|cangle=%s|nsfix=%s|%s|%s|%s|kgsl=%s|mali=%s|gc=%s|tu=%s|tegl=%s|pv=%s|aw=%s|ae=%s|ag=%s|vk=%s|kb=%s|al=%s' \
+        "$SFOS_GPU_MODE" "$SFOS_GPU_CHILD_ANGLE" "$nsfix" \
+        "$krel" "$dev_soc" "$dev_model" \
+        "$(dev_glob_sig /dev/kgsl)" \
+        "$(dev_glob_sig /dev/mali)" \
+        "$(file_sig "$GPUCHECK_BIN")" \
+        "$(file_sig "$TURNIP_ICD_LIB")" \
+        "$(file_sig "$TURNIP_EGL_LIB")" \
+        "$(file_sig "$PANVK_ICD_LIB")" \
+        "$(file_sig "$GPU_OPT/angle/lib/libangle-wayland.so")" \
+        "$(file_sig "$GPU_OPT/angle/lib/libangle-egl.so")" \
+        "$(file_sig "$GPU_OPT/angle/lib/libangle-gles.so")" \
+        "$(file_sig "$GPU_OPT/angle/lib/libvulkan.so.1")" \
+        "$(file_sig "$KBASE_SHIM")" \
+        "$(file_sig "$ALPHA_SHIM")"
+}
+
+# Atomically add or remove /opt/sfos-gpu/lib/libsfoskbase.so inside /etc/ld.so.preload
+# via same-directory mktemp + mv so concurrent ld.so startups never observe partial writes.
+sync_ld_preload() {
+    local want_kbase="$1"
+    local tmp=""
+    if [ "$want_kbase" = "1" ] && [ -r "$KBASE_SHIM" ]; then
+        if [ -f "$PRELOAD_FILE" ] && [ ! -L "$PRELOAD_FILE" ] && grep -qxF "$KBASE_SHIM" "$PRELOAD_FILE" 2>/dev/null; then
+            chmod 0644 "$PRELOAD_FILE" 2>/dev/null || true
+            return 0
+        fi
+        tmp="$(mktemp /etc/.ld.so.preload.XXXXXX)"
+        if [ -f "$PRELOAD_FILE" ] && [ ! -L "$PRELOAD_FILE" ]; then
+            grep -vxF "$KBASE_SHIM" "$PRELOAD_FILE" > "$tmp" 2>/dev/null || true
+        fi
+        printf '%s\n' "$KBASE_SHIM" >> "$tmp"
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$PRELOAD_FILE"
+    else
+        if [ -f "$PRELOAD_FILE" ] && grep -qxF "$KBASE_SHIM" "$PRELOAD_FILE" 2>/dev/null; then
+            tmp="$(mktemp /etc/.ld.so.preload.XXXXXX)"
+            grep -vxF "$KBASE_SHIM" "$PRELOAD_FILE" > "$tmp" 2>/dev/null || true
+            if [ -s "$tmp" ]; then
+                chmod 0644 "$tmp"
+                mv -f "$tmp" "$PRELOAD_FILE"
+            else
+                rm -f "$tmp" "$PRELOAD_FILE"
+            fi
+        fi
+    fi
+}
+
+# Manage Gecko 115 WebRender hardware acceleration prefs block cleanly in sailfish-browser prefs.js
+sync_browser_webrender_prefs() {
+    local enable="$1"
+    [ -f "$BROWSER_PREFS" ] && [ ! -L "$BROWSER_PREFS" ] || return 0
+    local tmp
+    tmp="$(mktemp "${BROWSER_PREFS}.sfos-gpu.XXXXXX")"
+    awk '
+        /^\/\/ SFOS_GPU_WEBRENDER_BEGIN$/ { skip=1; next }
+        /^\/\/ SFOS_GPU_WEBRENDER_END$/   { skip=0; next }
+        !skip { print }
+    ' "$BROWSER_PREFS" > "$tmp"
+    if [ "$enable" = "1" ]; then
+        local hz=120
+        if [ -f /run/sfos-bridge/display_geometry.env ] && [ ! -L /run/sfos-bridge/display_geometry.env ]; then
+            local mhz
+            mhz="$(awk -F= '/^SFOS_REFRESH_MHZ=/ {print $2; exit}' /run/sfos-bridge/display_geometry.env 2>/dev/null | tr -dc '0-9')"
+            if [ -n "$mhz" ] && [ "$mhz" -ge 60000 ] && [ "$mhz" -le 144000 ]; then
+                hz=$(( (mhz + 500) / 1000 ))
+            fi
+        fi
+        local gecko_hz=$(( hz >= 100 ? hz + 5 : hz + 2 ))
+        cat << EOF >> "$tmp"
+// SFOS_GPU_WEBRENDER_BEGIN
+user_pref("layout.frame_rate", ${gecko_hz});
+user_pref("gfx.webrender.all", true);
+user_pref("gfx.webrender.enabled", true);
+user_pref("gfx.webrender.software", false);
+user_pref("gfx.webrender.pbo-uploads", true);
+user_pref("gfx.webrender.precache-shaders", true);
+user_pref("gfx.webrender.program-binary-disk", true);
+user_pref("gfx.webrender.allow-partial-present-buffer-age", true);
+user_pref("layers.acceleration.force-enabled", true);
+user_pref("gfx.vsync.compositor.unobserve-count", 10);
+user_pref("nglayout.initialpaint.delay", 0);
+// SFOS_GPU_WEBRENDER_END
+EOF
+    fi
+    if ! cmp -s "$tmp" "$BROWSER_PREFS" 2>/dev/null; then
+        chmod 0644 "$tmp"
+        mv -f "$tmp" "$BROWSER_PREFS"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+# Run ldconfig only when ld.so.conf.d entries actually changed or cache is missing expected entry
+refresh_ldconfig_if_needed() {
+    local want_angle="$1"
+    local changed=0
+    local tmp=""
+
+    if [ "$want_angle" = "1" ]; then
+        if [ ! -f "$LD_ANGLE_CONF" ] || [ "$(cat "$LD_ANGLE_CONF" 2>/dev/null)" != "$GPU_OPT/angle/lib" ]; then
+            tmp="$(mktemp /etc/ld.so.conf.d/.10-sfos-gpu-angle.XXXXXX)"
+            printf '%s\n' "$GPU_OPT/angle/lib" > "$tmp"
+            chmod 0644 "$tmp"
+            mv -f "$tmp" "$LD_ANGLE_CONF"
+            changed=1
+        fi
+        if [ ! -f "$LD_DEPS_CONF" ] || [ "$(cat "$LD_DEPS_CONF" 2>/dev/null)" != "$GPU_OPT/deps/lib" ]; then
+            tmp="$(mktemp /etc/ld.so.conf.d/.11-sfos-gpu-deps.XXXXXX)"
+            printf '%s\n' "$GPU_OPT/deps/lib" > "$tmp"
+            chmod 0644 "$tmp"
+            mv -f "$tmp" "$LD_DEPS_CONF"
+            changed=1
+        fi
+        if [ "$changed" = "0" ] && ! ldconfig -p 2>/dev/null | grep -q "$GPU_OPT/angle/lib/libEGL.so.1"; then
+            changed=1
+        fi
+    else
+        if [ -f "$LD_ANGLE_CONF" ] || [ -f "$LD_DEPS_CONF" ]; then
+            rm -f "$LD_ANGLE_CONF" "$LD_DEPS_CONF"
+            changed=1
+        fi
+        if [ "$changed" = "0" ] && ldconfig -p 2>/dev/null | grep -q "$GPU_OPT/angle/lib/libEGL.so.1"; then
+            changed=1
+        fi
+    fi
+
+    if [ "$changed" = "1" ]; then
+        ldconfig
+    fi
+}
+
+write_icd_file() {
+    local driver="$1"
+    local dst="$2"
+    local tmp
+    tmp="$(mktemp "${dst}.XXXXXX")"
+    if [ "$driver" = "turnip" ]; then
+        cat << EOF > "$tmp"
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "$TURNIP_ICD_LIB",
+        "api_version": "1.4.368",
+        "library_arch": "64"
+    }
+}
+EOF
+    else
+        cat << EOF > "$tmp"
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "$PANVK_ICD_LIB",
+        "api_version": "1.3.370",
+        "library_arch": "64"
+    }
+}
+EOF
+    fi
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$dst"
+}
+
+# Execute a shell command string as defaultuser (100000:100000) WITHOUT invoking
+# PAM (`pam_systemd(su:session)` hangs 25s waiting for systemd-logind in early boot!).
+run_probe_as_defaultuser() {
+    local sh_cmd="$1"
+    if ! id defaultuser >/dev/null 2>&1; then
+        sh -c "$sh_cmd"
+        return $?
+    fi
+    local sup_groups="100000"
+    local id_g=""
+    id_g="$(id -G defaultuser 2>/dev/null | tr ' \t\r\n' ',' | sed 's/^,*//; s/,*$//; s/,,*/,/g' || true)"
+    [ -n "$id_g" ] && sup_groups="$id_g"
+
+    if [ -x /usr/sbin/capsh ]; then
+        HOME=/home/defaultuser USER=defaultuser LOGNAME=defaultuser \
+            /usr/sbin/capsh --gid=100000 --groups="$sup_groups" --uid=100000 -- -c "$sh_cmd"
+    elif command -v setpriv >/dev/null 2>&1; then
+        HOME=/home/defaultuser USER=defaultuser LOGNAME=defaultuser \
+            setpriv --reuid=100000 --regid=100000 --groups "$sup_groups" -- /bin/sh -c "$sh_cmd"
+    else
+        su -s /bin/sh defaultuser -c "$sh_cmd"
+    fi
+}
+
+run_vulkan_probe() {
+    local driver="$1"
+    local tmp_icd="$RUN_DIR/probe-${driver}.json"
+    write_icd_file "$driver" "$tmp_icd"
+
+    local preload=""
+    if [ "$driver" = "panvk" ] && [ -r "$KBASE_SHIM" ]; then
+        preload="$KBASE_SHIM"
+    fi
+
+    local probe_cmd="LD_LIBRARY_PATH=$GPU_OPT/deps/lib VK_DRIVER_FILES=$tmp_icd VK_ICD_FILENAMES=$tmp_icd MESA_SHADER_CACHE_DISABLE=true TMPDIR=$RUN_DIR SFOS_GPU_PROBE=1"
+    [ -n "$preload" ] && probe_cmd="$probe_cmd LD_PRELOAD=$preload"
+    probe_cmd="$probe_cmd $GPUCHECK_BIN --probe"
+
+    local out=""
+    local rc=0
+    out="$(run_probe_as_defaultuser "$probe_cmd" 2>&1)" || rc=$?
+    rm -f "$tmp_icd"
+
+    PROBE_OUT="$out"
+    PROBE_DEV="$(printf '%s\n' "$out" | sed -n 's/.*deviceName=\(.*\) type=.*/\1/p' | head -n 1)"
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'SFOS_GPU_CHECK=clear-readback'; then
+        PROBE_REASON="ok"
+        return 0
+    fi
+    local err_tag
+    err_tag="$(printf '%s\n' "$out" | sed -n 's/.*SFOS_GPU_ERROR=\([^ ]*\).*/\1/p' | head -n 1)"
+    [ -z "$err_tag" ] && err_tag="exit-${rc}"
+    if [ "$driver" = "panvk" ] && [ ! -d /sys/module/mali_nsfix ]; then
+        PROBE_REASON="${driver}:${err_tag}(check-mali_nsfix)"
+    else
+        PROBE_REASON="${driver}:${err_tag}"
+    fi
+    return 1
+}
+
+check_angle_kit() {
+    local driver="${1:-turnip}"
+    [ -x "$GPUCHECK_BIN" ] || return 1
+    [ -r "$GPU_OPT/angle/lib/libangle-wayland.so" ] || return 1
+    [ -r "$GPU_OPT/angle/lib/libangle-egl.so" ] || return 1
+    [ -r "$GPU_OPT/angle/lib/libangle-gles.so" ] || return 1
+    [ -r "$GPU_OPT/angle/lib/libangle-egl-alias.so" ] || return 1
+    [ -r "$GPU_OPT/angle/lib/libangle-gles-alias.so" ] || return 1
+    [ -r "$GPU_OPT/angle/lib/libvulkan.so.1" ] || return 1
+
+    local tmp_icd="$RUN_DIR/probe-angle-${driver}.json"
+    write_icd_file "$driver" "$tmp_icd"
+    local preload=""
+    if [ "$driver" = "panvk" ] && [ -r "$KBASE_SHIM" ]; then
+        preload="$KBASE_SHIM"
+    fi
+    local cmd="LD_LIBRARY_PATH=$GPU_OPT/angle/lib:$GPU_OPT/deps/lib VK_DRIVER_FILES=$tmp_icd VK_ICD_FILENAMES=$tmp_icd ANGLE_DEFAULT_PLATFORM=vulkan MESA_SHADER_CACHE_DISABLE=true TMPDIR=$RUN_DIR"
+    [ -n "$preload" ] && cmd="$cmd LD_PRELOAD=$preload"
+    cmd="$cmd $GPUCHECK_BIN --angle-init $GPU_OPT/angle/lib"
+
+    local out=""
+    local rc=0
+    out="$(run_probe_as_defaultuser "$cmd" 2>&1)" || rc=$?
+    rm -f "$tmp_icd"
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q 'SFOS_ANGLE_INIT=ok'; then
+        local rend
+        rend="$(printf '%s\n' "$out" | sed -n 's/.*SFOS_ANGLE_RENDERER=//p' | head -n 1)"
+        [ -n "$rend" ] && log "ANGLE live EGL init OK: $rend"
+        return 0
+    fi
+    log "ANGLE live EGL init failed (rc=$rc): $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-220)"
+    return 1
+}
+
+FINGERPRINT="$(compute_fingerprint)"
+DRIVER="software"
+DEVICE_NAME=""
+ANGLE_OK="0"
+CACHED="0"
+REASON="no-hardware-gpu"
+
+if [ "$SFOS_GPU_MODE" = "software" ]; then
+    DRIVER="software"
+    REASON="forced-software"
+else
+    # Try cached probe result ONLY for hardware drivers (never lock boots into software!)
+    if [ "$SFOS_GPU_FORCE_REPROBE" != "1" ] && [ -r "$CACHE_FILE" ]; then
+        C_FP=""
+        C_DRV=""
+        C_DEV=""
+        C_ANGLE="0"
+        C_REASON=""
+        if load_cache_file "$CACHE_FILE"; then
+            if [ "$C_FP" = "$FINGERPRINT" ] && { [ "$C_DRV" = "turnip" ] || [ "$C_DRV" = "panvk" ]; }; then
+                DRIVER="$C_DRV"
+                DEVICE_NAME="$C_DEV"
+                ANGLE_OK="$C_ANGLE"
+                REASON="$C_REASON"
+                CACHED="1"
+            elif [ "$C_DRV" = "software" ]; then
+                rm -f "$CACHE_FILE" 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    if [ "$CACHED" = "0" ]; then
+        CANDIDATES=""
+        if [ "$SFOS_GPU_MODE" != "panvk" ] && is_char_dev /dev/kgsl-3d0 && [ -r "$TURNIP_ICD_LIB" ]; then
+            CANDIDATES="$CANDIDATES turnip"
+        fi
+        if [ "$SFOS_GPU_MODE" != "turnip-only" ] && is_char_dev /dev/mali0 && [ -r "$PANVK_ICD_LIB" ]; then
+            CANDIDATES="$CANDIDATES panvk"
+        fi
+
+        if [ -z "$CANDIDATES" ]; then
+            DRIVER="software"
+            REASON="unsupported-gpu-node"
+        elif [ ! -x "$GPUCHECK_BIN" ]; then
+            # Legacy fallback when only /opt/turnip is installed without /opt/sfos-gpu
+            if is_char_dev /dev/kgsl-3d0 && [ -r "$TURNIP_ICD_LIB" ]; then
+                DRIVER="turnip"
+                DEVICE_NAME="Adreno (unprobed)"
+                ANGLE_OK="0"
+                REASON="no-gpucheck-legacy-turnip"
+            else
+                DRIVER="software"
+                REASON="no-gpucheck"
+            fi
+        else
+            LAST_FAIL="probe-failed"
+            for cand in $CANDIDATES; do
+                PROBE_OUT=""
+                PROBE_DEV=""
+                PROBE_REASON=""
+                if run_vulkan_probe "$cand"; then
+                    DRIVER="$cand"
+                    DEVICE_NAME="$PROBE_DEV"
+                    REASON="ok"
+                    break
+                else
+                    LAST_FAIL="$PROBE_REASON"
+                    [ -n "$PROBE_DEV" ] && DEVICE_NAME="$PROBE_DEV"
+                    log "probe failed for $cand: $PROBE_REASON"
+                fi
+            done
+            if [ "$DRIVER" = "software" ]; then
+                REASON="$LAST_FAIL"
+            else
+                if check_angle_kit "$DRIVER"; then
+                    ANGLE_OK="1"
+                else
+                    ANGLE_OK="0"
+                    log "ANGLE live init check failed; falling back child apps to stock llvmpipe"
+                fi
+            fi
+        fi
+    fi
+fi
+
+# Determine effective tier configuration
+USE_CHILD_ANGLE="0"
+if [ "$DRIVER" = "turnip" ] || [ "$DRIVER" = "panvk" ]; then
+    if [ "$ANGLE_OK" = "1" ] && [ "$SFOS_GPU_CHILD_ANGLE" = "1" ] && [ "$SFOS_GPU_MODE" != "turnip-only" ]; then
+        USE_CHILD_ANGLE="1"
+    fi
+fi
+
+# On Mali without ANGLE kit, fall back safely to software (no Turnip+Zink on Mali)
+if [ "$DRIVER" = "panvk" ] && [ "$USE_CHILD_ANGLE" != "1" ]; then
+    DRIVER="software"
+    REASON="panvk-requires-angle-kit"
+fi
+
+# Persist probe cache ONLY for verified hardware GPU drivers; never cache DRIVER="software"
+# across boots so transient early-boot or LKM load timing never causes permanent lockout.
+if [ "$CACHED" = "0" ]; then
+    if [ "$DRIVER" = "turnip" ] || [ "$DRIVER" = "panvk" ]; then
+        CACHE_TMP="$(mktemp "${CACHE_DIR}/.probe.cache.XXXXXX")"
+        cat << EOF > "$CACHE_TMP"
+C_FP='${FINGERPRINT}'
+C_DRV='${DRIVER}'
+C_DEV='$(printf '%s' "$DEVICE_NAME" | tr -d "'\r\n")'
+C_ANGLE='${ANGLE_OK}'
+C_REASON='$(printf '%s' "$REASON" | tr -d "'\r\n")'
+C_TIME='$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)'
+EOF
+        chmod 0644 "$CACHE_TMP"
+        mv -f "$CACHE_TMP" "$CACHE_FILE"
+    else
+        rm -f "$CACHE_FILE" 2>/dev/null || true
+    fi
+fi
+
+BRIDGE_TIER="MMAP_NEON"
+LIPSTICK_TIER="llvmpipe"
+EFFECTIVE_MODE="software"
+
+BRIDGE_TMP="$(mktemp "$RUN_DIR/.bridge.env.XXXXXX")"
+LIPSTICK_TMP="$(mktemp "$RUN_DIR/.lipstick.env.XXXXXX")"
+NEMO_TMP="$(mktemp "/var/lib/environment/nemo/.91-sfos-gpu.XXXXXX")"
+
+if [ "$DRIVER" = "turnip" ]; then
+    BRIDGE_TIER="GPU_DMABUF"
+    LIPSTICK_TIER="turnip-zink"
+    EFFECTIVE_MODE="$([ "$USE_CHILD_ANGLE" = "1" ] && echo "turnip+angle" || echo "turnip-only")"
+
+    # 1. sfos-anland-bridge env (Mesa 27.0 Turnip+Zink -> zero-copy GPU_DMABUF @ 120Hz)
+    cat << EOF > "$BRIDGE_TMP"
+LD_LIBRARY_PATH=$TURNIP_OPT/lib/aarch64-linux-gnu
+__EGL_VENDOR_LIBRARY_DIRS=$TURNIP_OPT/share/glvnd/egl_vendor.d
+VK_ICD_FILENAMES=$TURNIP_OPT/share/vulkan/icd.d/freedreno_icd.aarch64.json
+VK_DRIVER_FILES=$TURNIP_OPT/share/vulkan/icd.d/freedreno_icd.aarch64.json
+LIBGL_DRIVERS_PATH=$TURNIP_OPT/lib/aarch64-linux-gnu/dri
+MESA_LOADER_DRIVER_OVERRIDE=zink
+GALLIUM_DRIVER=zink
+TU_DEBUG=noconform
+MESA_SHADER_CACHE_DIR=$MESA_ROOT_CACHE
+EOF
+
+    # 2. sailfish-lipstick env (Mesa 27.0 Turnip+Zink -> zwp_linux_dmabuf_v1 to bridge)
+    LIPSTICK_PRELOAD="$WAYLAND_PARENT"
+    if [ "$USE_CHILD_ANGLE" = "1" ] && [ -r "$ALPHA_SHIM" ]; then
+        LIPSTICK_PRELOAD="$ALPHA_SHIM:$LIPSTICK_PRELOAD"
+    fi
+    if [ -r "$TVA_SHIM" ]; then
+        LIPSTICK_PRELOAD="$TVA_SHIM:$LIPSTICK_PRELOAD"
+    fi
+    cat << EOF > "$LIPSTICK_TMP"
+LD_LIBRARY_PATH=$TURNIP_OPT/lib/aarch64-linux-gnu
+__EGL_VENDOR_LIBRARY_DIRS=$TURNIP_OPT/share/glvnd/egl_vendor.d
+VK_ICD_FILENAMES=$TURNIP_OPT/share/vulkan/icd.d/freedreno_icd.aarch64.json
+VK_DRIVER_FILES=$TURNIP_OPT/share/vulkan/icd.d/freedreno_icd.aarch64.json
+LIBGL_DRIVERS_PATH=$TURNIP_OPT/lib/aarch64-linux-gnu/dri
+MESA_LOADER_DRIVER_OVERRIDE=zink
+GALLIUM_DRIVER=zink
+TU_DEBUG=noconform
+MESA_SHADER_CACHE_DIR=/home/defaultuser/.cache/mesa_shader_cache
+QSG_RENDER_LOOP=threaded
+LIBGL_ALWAYS_SOFTWARE=0
+LD_PRELOAD=$LIPSTICK_PRELOAD
+EOF
+
+    # 3. Child apps (Silica apps, maliit-server, Gecko 115 sailfish-browser)
+    sync_ld_preload 0
+    if [ "$USE_CHILD_ANGLE" = "1" ]; then
+        write_icd_file "turnip" "$ACTIVE_ICD"
+        rm -f /etc/vulkan/icd.d/sfos-active-icd.json 2>/dev/null || true
+        refresh_ldconfig_if_needed 1
+        cat << EOF > "$NEMO_TMP"
+SFOS_GPU=1
+SFOS_GPU_DRIVER=turnip
+ANGLE_DEFAULT_PLATFORM=vulkan
+VK_DRIVER_FILES=$ACTIVE_ICD
+MESA_VK_WSI_DEBUG=sw
+MESA_VK_WSI_PRESENT_MODE=mailbox
+TU_DEBUG=hiprio
+MESA_SHADER_CACHE_DIR=/home/defaultuser/.cache/mesa_shader_cache
+MESA_SHADER_CACHE_MAX_SIZE=256M
+QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=wayland-egl
+QT_WAYLAND_HARDWARE_INTEGRATION=wayland-egl
+EGL_PLATFORM=wayland
+LIBGL_ALWAYS_SOFTWARE=0
+EOF
+        sync_browser_webrender_prefs "$SFOS_GPU_GECKO_WEBRENDER"
+    else
+        rm -f "$ACTIVE_ICD" /etc/vulkan/icd.d/sfos-active-icd.json 2>/dev/null || true
+        refresh_ldconfig_if_needed 0
+        cat << 'EOF' > "$NEMO_TMP"
+SFOS_GPU=0
+SFOS_GPU_DRIVER=software
+LIBGL_ALWAYS_SOFTWARE=1
+mesa_glthread=true
+EOF
+        sync_browser_webrender_prefs 0
+    fi
+
+elif [ "$DRIVER" = "panvk" ]; then
+    BRIDGE_TIER="MMAP_NEON"
+    LIPSTICK_TIER="panvk-angle"
+    EFFECTIVE_MODE="panvk+angle"
+
+    # 1. sfos-anland-bridge env (clean MMAP_NEON; bypasses ANGLE ld.so.cache)
+    cat << 'EOF' > "$BRIDGE_TMP"
+LD_LIBRARY_PATH=/usr/lib64
+SFOS_GPU_DRIVER=panvk
+EOF
+
+    # 2. sailfish-lipstick env (ANGLE-over-Vulkan + PanVK-kbase + wl_shm -> bridge MMAP_NEON)
+    LIPSTICK_PRELOAD="$WAYLAND_PARENT"
+    [ -r "$ALPHA_SHIM" ] && LIPSTICK_PRELOAD="$ALPHA_SHIM:$LIPSTICK_PRELOAD"
+    [ -r "$KBASE_SHIM" ] && LIPSTICK_PRELOAD="$KBASE_SHIM:$LIPSTICK_PRELOAD"
+    cat << EOF > "$LIPSTICK_TMP"
+LD_LIBRARY_PATH=$GPU_OPT/angle/lib:$GPU_OPT/deps/lib
+SFOS_GPU=1
+SFOS_GPU_DRIVER=panvk
+ANGLE_DEFAULT_PLATFORM=vulkan
+VK_DRIVER_FILES=$ACTIVE_ICD
+MESA_VK_WSI_DEBUG=sw,linear
+MESA_VK_WSI_PRESENT_MODE=mailbox
+MESA_SHADER_CACHE_DIR=/home/defaultuser/.cache/mesa_shader_cache
+MESA_SHADER_CACHE_MAX_SIZE=256M
+QSG_RENDER_LOOP=threaded
+LIBGL_ALWAYS_SOFTWARE=0
+LD_PRELOAD=$LIPSTICK_PRELOAD
+EOF
+
+    # 3. System-wide ANGLE + PanVK + kbase_compat preload (works across AT_SECURE=1 setgid boosters)
+    write_icd_file "panvk" "$ACTIVE_ICD"
+    rm -f /etc/vulkan/icd.d/sfos-active-icd.json 2>/dev/null || true
+    sync_ld_preload 1
+    refresh_ldconfig_if_needed 1
+    cat << EOF > "$NEMO_TMP"
+SFOS_GPU=1
+SFOS_GPU_DRIVER=panvk
+ANGLE_DEFAULT_PLATFORM=vulkan
+VK_DRIVER_FILES=$ACTIVE_ICD
+MESA_VK_WSI_DEBUG=sw,linear
+MESA_VK_WSI_PRESENT_MODE=mailbox
+MESA_SHADER_CACHE_DIR=/home/defaultuser/.cache/mesa_shader_cache
+MESA_SHADER_CACHE_MAX_SIZE=256M
+QT_WAYLAND_CLIENT_BUFFER_INTEGRATION=wayland-egl
+QT_WAYLAND_HARDWARE_INTEGRATION=wayland-egl
+EGL_PLATFORM=wayland
+LIBGL_ALWAYS_SOFTWARE=0
+EOF
+    sync_browser_webrender_prefs "$SFOS_GPU_GECKO_WEBRENDER"
+
+else
+    # 100% safe stock Sailfish Mesa 24.1 llvmpipe fallback
+    BRIDGE_TIER="MMAP_NEON"
+    LIPSTICK_TIER="llvmpipe"
+    EFFECTIVE_MODE="software"
+    USE_CHILD_ANGLE="0"
+
+    cat << 'EOF' > "$BRIDGE_TMP"
+LD_LIBRARY_PATH=/usr/lib64
+SFOS_GPU_DRIVER=software
+EOF
+
+    cat << EOF > "$LIPSTICK_TMP"
+LIBGL_ALWAYS_SOFTWARE=1
+QSG_RENDER_LOOP=basic
+mesa_glthread=true
+LD_PRELOAD=$WAYLAND_PARENT
+EOF
+
+    sync_ld_preload 0
+    rm -f "$ACTIVE_ICD" /etc/vulkan/icd.d/sfos-active-icd.json 2>/dev/null || true
+    refresh_ldconfig_if_needed 0
+    cat << 'EOF' > "$NEMO_TMP"
+SFOS_GPU=0
+SFOS_GPU_DRIVER=software
+LIBGL_ALWAYS_SOFTWARE=1
+QSG_RENDER_LOOP=basic
+mesa_glthread=true
+EOF
+    sync_browser_webrender_prefs 0
+fi
+
+# Atomically publish runtime files
+chmod 0644 "$BRIDGE_TMP" "$LIPSTICK_TMP" "$NEMO_TMP"
+mv -f "$BRIDGE_TMP" "$RUN_DIR/bridge.env"
+mv -f "$LIPSTICK_TMP" "$RUN_DIR/lipstick.env"
+mv -f "$NEMO_TMP" "$NEMO_GPU_ENV"
+
+DRIVER_TMP="$(mktemp "$RUN_DIR/.driver.XXXXXX")"
+printf '%s\n' "$DRIVER" > "$DRIVER_TMP"
+chmod 0644 "$DRIVER_TMP"
+mv -f "$DRIVER_TMP" "$RUN_DIR/driver"
+
+STATUS_TMP="$(mktemp "$RUN_DIR/.status.env.XXXXXX")"
+cat << EOF > "$STATUS_TMP"
+DRIVER='${DRIVER}'
+DEVICE_NAME='$(printf '%s' "$DEVICE_NAME" | tr -d "'\r\n")'
+MODE='${EFFECTIVE_MODE}'
+CHILD_ANGLE='${USE_CHILD_ANGLE}'
+BRIDGE_TIER='${BRIDGE_TIER}'
+LIPSTICK_TIER='${LIPSTICK_TIER}'
+CACHED='${CACHED}'
+REASON='$(printf '%s' "$REASON" | tr -d "'\r\n")'
+EOF
+chmod 0644 "$STATUS_TMP"
+mv -f "$STATUS_TMP" "$RUN_DIR/status.env"
+
+log "mode=${EFFECTIVE_MODE} driver=${DRIVER} child_angle=${USE_CHILD_ANGLE} bridge=${BRIDGE_TIER} lipstick=${LIPSTICK_TIER} cached=${CACHED} device='${DEVICE_NAME:-none}' reason=${REASON}"
+exit 0

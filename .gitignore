@@ -1,0 +1,36 @@
+# Sailfish OS rootfs & RPM build caches (rebuilt reproducibly in CI)
+runtime/sfos-rootfs-out/
+runtime/rpm-cache/
+runtime/gpu-kit/turnip-opt-arm64.tar.gz
+runtime/gpu-kit/deps-arm64/
+runtime/gpu-kit/extracted/
+runtime/gpu-kit/.download-cache/
+
+# Android / Gradle local settings & build artifacts
+local.properties
+app/local.properties
+.gradle/
+app/.gradle/
+app/build/
+app/app/build/
+app/app/.cxx/
+.idea/
+app/.idea/
+*.iml
+*.apk
+*.aab
+dist/
+
+# LKM local build outputs (prebuilt .ko assets live in app/app/src/main/assets/ko/)
+lkm/out/
+lkm/v4l2loopback/undef.txt
+
+# OS / Editor / Python artifacts
+.DS_Store
+._*
+Thumbs.db
+__pycache__/
+*.py[cod]
+*.swp
+*.swo
+*~

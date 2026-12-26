@@ -1,0 +1,19 @@
+[Unit]
+Description=Sailfish OS Android BlueZ 5 D-Bus Bluetooth Bridge
+DefaultDependencies=no
+Requires=dbus.service
+After=local-fs.target dbus.socket dbus.service
+Before=basic.target bluetooth.target user@100000.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=dbus
+BusName=org.bluez
+User=root
+ExecStart=/usr/local/bin/sfos-bluez-bridge
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target graphical.target bluetooth.target
+Alias=dbus-org.bluez.service

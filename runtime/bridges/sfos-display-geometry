@@ -1,0 +1,863 @@
+#!/bin/sh
+# Live Sailfish Silica display geometry & seat0 session guardian
+# 1) Ensures /run/systemd/{sessions/c1,seats/seat0,users/100000} stays active so sailjaild
+#    never rejects launcher taps with "Invalid user id: 4294967295".
+# 2) Ensures all Silica theme icon zoom subdirectories (z1.25..z2.5) exist.
+# 3) Watches /run/sfos-bridge/display_geometry.env written by Anland MainActivity
+#    using a strict key-value parser (never shell source), syncs cutouts/rounded_corners/
+#    pixel_ratio/orientationLock/haptics into dconf & profiled without PAM churn,
+#    and restarts lipstick only when active viewport dimensions change.
+
+GEO_FILE="/run/sfos-bridge/display_geometry.env"
+NET_STATE_FILE="/run/sfos-bridge/net_state.txt"
+DEV_INFO_FILE="/run/sfos-bridge/device_info.env"
+DCONF_VENDOR="/etc/dconf/db/vendor-variant.d/90-droidspaces.txt"
+STAMP_DIR="/run/sfos-geometry"
+LIPSTICK_VP_STAMP="/run/sfos-anland/lipstick.vp"
+GEO_MTIME_STAMP="$STAMP_DIR/geo.stamp"
+DEV_MTIME_STAMP="$STAMP_DIR/dev.stamp"
+NET_MTIME_STAMP="$STAMP_DIR/net.stamp"
+
+CR="$(printf '\r')"
+NL="$(printf '\nx')"
+NL="${NL%x}"
+SQ="'"
+
+LAST_VENDOR_SIG=""
+LAST_DCONF_SIG=""
+LAST_HAP_VAL=""
+LAST_DEV_SIG=""
+LAST_DNS=""
+LAST_TZ=""
+NET_TICK=30
+
+mkdir -p "$STAMP_DIR"
+chown -h 0:0 "$STAMP_DIR" 2>/dev/null || true
+chmod 0700 "$STAMP_DIR" 2>/dev/null || true
+
+strip_matching_quotes() {
+    local v="$1"
+    case "$v" in
+        \"*\")
+            v="${v#\"}"
+            v="${v%\"}"
+            ;;
+        \'*\')
+            v="${v#\'}"
+            v="${v%\'}"
+            ;;
+    esac
+    printf '%s' "$v"
+}
+
+sanitize_ini_text() {
+    printf '%s' "$1" | LC_ALL=C tr -d '[:cntrl:]"'\''$`\\[]=;#' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+resolve_user_bus_socket() {
+    if [ -S /run/user/100000/dbus/user_bus_socket ]; then
+        printf '/run/user/100000/dbus/user_bus_socket'
+        return 0
+    fi
+    if [ -S /run/user/100000/bus ]; then
+        printf '/run/user/100000/bus'
+        return 0
+    fi
+    return 1
+}
+
+# Drop privileges to defaultuser (100000:100000) without invoking pam_systemd login sessions.
+run_as_defaultuser() {
+    local ubus="/run/user/100000/dbus/user_bus_socket"
+    [ -S "$ubus" ] || [ ! -S /run/user/100000/bus ] || ubus="/run/user/100000/bus"
+    if command -v setpriv >/dev/null 2>&1; then
+        HOME=/home/defaultuser USER=defaultuser LOGNAME=defaultuser \
+        XDG_RUNTIME_DIR=/run/user/100000 \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$ubus" \
+        setpriv --reuid=100000 --regid=100000 --init-groups -- "$@"
+    elif [ -x /usr/sbin/capsh ]; then
+        local cmd="$1"
+        shift
+        HOME=/home/defaultuser USER=defaultuser LOGNAME=defaultuser \
+        XDG_RUNTIME_DIR=/run/user/100000 \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$ubus" \
+        /usr/sbin/capsh --gid=100000 --groups=100000 --uid=100000 -- -c 'exec "$@"' sh "$cmd" "$@"
+    elif [ -x /usr/sbin/runuser ]; then
+        HOME=/home/defaultuser USER=defaultuser LOGNAME=defaultuser \
+        XDG_RUNTIME_DIR=/run/user/100000 \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$ubus" \
+        /usr/sbin/runuser -u defaultuser -- "$@"
+    else
+        return 1
+    fi
+}
+
+is_valid_ipv4() {
+    local ip="$1" oct old_ifs
+    case "$ip" in
+        ''|*.*.*.*.*|*[!0-9.]*|.*|*.) return 1 ;;
+        *.*.*.*) ;;
+        *) return 1 ;;
+    esac
+    old_ifs="$IFS"
+    IFS='.'
+    set -f
+    # shellcheck disable=SC2086
+    set -- $ip
+    set +f
+    IFS="$old_ifs"
+    [ "$#" -eq 4 ] || return 1
+    for oct in "$1" "$2" "$3" "$4"; do
+        case "$oct" in
+            '') return 1 ;;
+            0) ;;
+            0*) return 1 ;;
+        esac
+        [ "$oct" -ge 0 ] && [ "$oct" -le 255 ] || return 1
+    done
+    return 0
+}
+
+is_valid_ipv6() {
+    local ip="$1" g old_ifs
+    [ "${#ip}" -ge 2 ] && [ "${#ip}" -le 39 ] || return 1
+    case "$ip" in
+        *:*) ;;
+        *) return 1 ;;
+    esac
+    case "$ip" in
+        *[!0-9a-fA-F:]*|*:::*) return 1 ;;
+        :[!:]*) return 1 ;;
+        *[!:]:) return 1 ;;
+        *::*::*) return 1 ;;
+    esac
+    old_ifs="$IFS"
+    IFS=':'
+    set -f
+    # shellcheck disable=SC2086
+    set -- $ip
+    set +f
+    IFS="$old_ifs"
+    [ "$#" -le 8 ] || return 1
+    for g in "$@"; do
+        [ "${#g}" -le 4 ] || return 1
+    done
+    return 0
+}
+
+is_valid_ip() {
+    is_valid_ipv4 "$1" || is_valid_ipv6 "$1"
+}
+
+is_valid_timezone() {
+    local tz="$1"
+    [ -n "$tz" ] && [ "${#tz}" -le 64 ] || return 1
+    case "$tz" in
+        /*|*/|*..*|*//*|*[!A-Za-z0-9_+/-]*) return 1 ;;
+    esac
+    [ -f "/usr/share/zoneinfo/$tz" ] || return 1
+    return 0
+}
+
+is_valid_gvariant_list() {
+    local v="$1" old_ifs clean
+    [ -z "$v" ] && return 0
+    case "$v" in
+        *"$NL"*|*"$CR"*) return 1 ;;
+        \[*\]) ;;
+        *) return 1 ;;
+    esac
+    old_ifs="$IFS"
+    IFS="[]${SQ}()"
+    set -f
+    # shellcheck disable=SC2086
+    set -- $v
+    set +f
+    IFS=""
+    clean="$*"
+    IFS="$old_ifs"
+    case "$clean" in
+        *[!0-9A-Za-z_,' '-]*) return 1 ;;
+    esac
+    return 0
+}
+
+parse_geometry_env() {
+    local file="$1" raw line key val
+    SFOS_DISPLAY_MODE=""
+    SFOS_VIEWPORT_W=""
+    SFOS_VIEWPORT_H=""
+    SFOS_PAD_LEFT=""
+    SFOS_PAD_TOP=""
+    SFOS_PAD_RIGHT=""
+    SFOS_PAD_BOTTOM=""
+    SFOS_PIXEL_RATIO=""
+    SFOS_SIZE_CATEGORY=""
+    SFOS_CUTOUTS=""
+    SFOS_ROUNDED_CORNERS=""
+    SFOS_REFRESH_MHZ=""
+    SFOS_FPS_OVERLAY=""
+    SFOS_AUTO_ROTATE=""
+    SFOS_HAPTICS_ENABLED=""
+
+    while IFS= read -r raw || [ -n "$raw" ]; do
+        line="${raw%"$CR"}"
+        case "$line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="$(strip_matching_quotes "$val")"
+        case "$key" in
+            SFOS_DISPLAY_MODE)
+                case "$val" in
+                    ''|*[!A-Za-z0-9_-]*) ;;
+                    *) SFOS_DISPLAY_MODE="$val" ;;
+                esac
+                ;;
+            SFOS_VIEWPORT_W|SFOS_VIEWPORT_H|SFOS_PAD_LEFT|SFOS_PAD_TOP|SFOS_PAD_RIGHT|SFOS_PAD_BOTTOM|SFOS_REFRESH_MHZ)
+                case "$val" in
+                    ''|*[!0-9]*) ;;
+                    *)
+                        case "$key" in
+                            SFOS_VIEWPORT_W)  SFOS_VIEWPORT_W="$val" ;;
+                            SFOS_VIEWPORT_H)  SFOS_VIEWPORT_H="$val" ;;
+                            SFOS_PAD_LEFT)    SFOS_PAD_LEFT="$val" ;;
+                            SFOS_PAD_TOP)     SFOS_PAD_TOP="$val" ;;
+                            SFOS_PAD_RIGHT)   SFOS_PAD_RIGHT="$val" ;;
+                            SFOS_PAD_BOTTOM)  SFOS_PAD_BOTTOM="$val" ;;
+                            SFOS_REFRESH_MHZ) SFOS_REFRESH_MHZ="$val" ;;
+                        esac
+                        ;;
+                esac
+                ;;
+            SFOS_PIXEL_RATIO)
+                case "$val" in
+                    ''|.|.*.*|*[!0-9.]*) ;;
+                    *) SFOS_PIXEL_RATIO="$val" ;;
+                esac
+                ;;
+            SFOS_SIZE_CATEGORY)
+                case "$val" in
+                    small|medium|large|extralarge) SFOS_SIZE_CATEGORY="$val" ;;
+                esac
+                ;;
+            SFOS_FPS_OVERLAY)
+                case "$val" in
+                    0|1) SFOS_FPS_OVERLAY="$val" ;;
+                esac
+                ;;
+            SFOS_AUTO_ROTATE)
+                case "$val" in
+                    0|1) SFOS_AUTO_ROTATE="$val" ;;
+                esac
+                ;;
+            SFOS_HAPTICS_ENABLED)
+                case "$val" in
+                    0|1) SFOS_HAPTICS_ENABLED="$val" ;;
+                esac
+                ;;
+            SFOS_CUTOUTS)
+                is_valid_gvariant_list "$val" && SFOS_CUTOUTS="$val"
+                ;;
+            SFOS_ROUNDED_CORNERS)
+                is_valid_gvariant_list "$val" && SFOS_ROUNDED_CORNERS="$val"
+                ;;
+        esac
+    done < "$file"
+}
+
+parse_device_info_env() {
+    local file="$1" raw line key val
+    DEVICE_MANUFACTURER=""
+    DEVICE_PRETTY_NAME=""
+    DEVICE_MODEL=""
+    DEVICE_CODE=""
+    DEVICE_SOC=""
+    DEVICE_SERIAL=""
+
+    while IFS= read -r raw || [ -n "$raw" ]; do
+        line="${raw%"$CR"}"
+        case "$line" in
+            ''|'#'*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        key="${line%%=*}"
+        val="${line#*=}"
+        val="$(strip_matching_quotes "$val")"
+        case "$key" in
+            DEVICE_MANUFACTURER) DEVICE_MANUFACTURER="$(sanitize_ini_text "$val")" ;;
+            DEVICE_PRETTY_NAME)  DEVICE_PRETTY_NAME="$(sanitize_ini_text "$val")" ;;
+            DEVICE_MODEL)        DEVICE_MODEL="$(sanitize_ini_text "$val")" ;;
+            DEVICE_SOC)          DEVICE_SOC="$(sanitize_ini_text "$val")" ;;
+            DEVICE_CODE)         DEVICE_CODE="$(printf '%s' "$val" | tr -cd 'A-Za-z0-9_-')" ;;
+            DEVICE_SERIAL)       DEVICE_SERIAL="$(printf '%s' "$val" | tr -cd 'A-Za-z0-9_-')" ;;
+        esac
+    done < "$file"
+}
+
+ensure_silica_theme_dirs() {
+    local base="/usr/share/themes/sailfish-default/silica"
+    if [ -d "$base/z1.0" ]; then
+        for z in z1.25 z1.5 z1.75 z2.0 z2.5; do
+            [ -e "$base/$z" ] || ln -s z1.0 "$base/$z" 2>/dev/null || true
+        done
+        if [ -d "$base/z2.0" ]; then
+            [ -d "$base/z2.25" ] && [ ! -L "$base/z2.25" ] || ln -sfn z2.0 "$base/z2.25" 2>/dev/null || true
+        else
+            [ -e "$base/z2.25" ] || ln -s z1.0 "$base/z2.25" 2>/dev/null || true
+        fi
+    fi
+}
+
+ensure_active_seat0_session() {
+    if [ -f /run/systemd/sessions/c1 ] && [ -r /run/systemd/seats/seat0 ]; then
+        local sline
+        while IFS= read -r sline || [ -n "$sline" ]; do
+            if [ "$sline" = "ACTIVE=c1" ]; then
+                return 0
+            fi
+        done < /run/systemd/seats/seat0
+    fi
+    mkdir -p /run/systemd/sessions /run/systemd/seats /run/systemd/users
+    local upid="120"
+    if [ -x /bin/systemctl ]; then
+        upid="$(systemctl show -p MainPID --value user@100000.service 2>/dev/null || printf '120')"
+    fi
+    case "$upid" in
+        ''|0|*[!0-9]*) upid="120" ;;
+    esac
+
+    local tmp_c1 tmp_seat tmp_user
+    tmp_c1="$(mktemp /run/systemd/sessions/.c1.XXXXXX)" || return 1
+    {
+        printf '# This is private data. Do not parse.\n'
+        printf 'UID=100000\nUSER=defaultuser\nACTIVE=1\nSTATE=active\nREMOTE=0\n'
+        printf 'TYPE=wayland\nCLASS=user\nSCOPE=user@100000.service\n'
+        printf 'FIFO=/run/systemd/sessions/c1.ref\nSEAT=seat0\nDISPLAY=:0\n'
+        printf 'SERVICE=autologin\nLEADER=%s\nAUDIT=1\n' "$upid"
+    } > "$tmp_c1" && chmod 0644 "$tmp_c1" && mv -f "$tmp_c1" /run/systemd/sessions/c1 || rm -f "$tmp_c1"
+
+    tmp_seat="$(mktemp /run/systemd/seats/.seat0.XXXXXX)" || return 1
+    cat << 'EOF' > "$tmp_seat"
+# This is private data. Do not parse.
+IS_SEAT0=1
+CAN_MULTI_SESSION=1
+CAN_TTY=0
+CAN_GRAPHICAL=1
+ACTIVE=c1
+ACTIVE_UID=100000
+SESSIONS=c1
+UIDS=100000
+EOF
+    chmod 0644 "$tmp_seat" && mv -f "$tmp_seat" /run/systemd/seats/seat0 || rm -f "$tmp_seat"
+
+    tmp_user="$(mktemp /run/systemd/users/.100000.XXXXXX)" || return 1
+    cat << 'EOF' > "$tmp_user"
+# This is private data. Do not parse.
+NAME=defaultuser
+STATE=active
+RUNTIME=/run/user/100000
+SERVICE=user@100000.service
+SLICE=user-100000.slice
+DISPLAY=c1
+SESSIONS=c1
+SEATS=seat0
+ACTIVE_SESSIONS=c1
+ONLINE_SESSIONS=c1
+ACTIVE_SEATS=seat0
+ONLINE_SEATS=seat0
+EOF
+    chmod 0644 "$tmp_user" && mv -f "$tmp_user" /run/systemd/users/100000 || rm -f "$tmp_user"
+}
+
+apply_geometry() {
+    local force_read="${1:-0}"
+    [ -f "$GEO_FILE" ] && [ ! -L "$GEO_FILE" ] && [ -r "$GEO_FILE" ] || return 0
+
+    local need_file_check=0
+    if [ "$force_read" = "1" ] || [ ! -e "$GEO_MTIME_STAMP" ] || [ "$GEO_FILE" -nt "$GEO_MTIME_STAMP" ]; then
+        need_file_check=1
+    fi
+
+    local has_user_bus=0
+    if [ -S /run/user/100000/dbus/user_bus_socket ] || [ -S /run/user/100000/bus ]; then
+        has_user_bus=1
+    fi
+
+    if [ "$need_file_check" -eq 0 ]; then
+        if [ -z "$LAST_VENDOR_SIG" ] || [ "$LAST_VENDOR_SIG" = "$LAST_DCONF_SIG" ] || [ "$has_user_bus" -eq 0 ]; then
+            return 0
+        fi
+    else
+        : > "$GEO_MTIME_STAMP"
+    fi
+
+    parse_geometry_env "$GEO_FILE"
+
+    local ratio="${SFOS_PIXEL_RATIO:-2.25}"
+    local icon_sub="z2.0"
+    case "$ratio" in
+        1|1.0|1.00|1.25|1.5|1.50|1.75) icon_sub="z1.0" ;;
+        2.5|2.50|2.75|3|3.0|3.00)     [ -d "/usr/share/themes/sailfish-default/silica/z2.5/icons" ] && icon_sub="z2.5" || icon_sub="z2.0" ;;
+        *)                             [ -d "/usr/share/themes/sailfish-default/silica/z2.0/icons" ] && icon_sub="z2.0" || icon_sub="z1.0" ;;
+    esac
+    local size_cat="${SFOS_SIZE_CATEGORY:-medium}"
+    local auto_rot="${SFOS_AUTO_ROTATE:-1}"
+    local orient_lock="dynamic"
+    [ "$auto_rot" = "0" ] && orient_lock="portrait"
+    local fps_ov="${SFOS_FPS_OVERLAY:-0}"
+    local hap_en="${SFOS_HAPTICS_ENABLED:-1}"
+    local refresh_mhz="${SFOS_REFRESH_MHZ:-60000}"
+    local cur_vp="${SFOS_VIEWPORT_W}x${SFOS_VIEWPORT_H}:${size_cat}:${icon_sub}"
+    local cur_sig="${SFOS_DISPLAY_MODE}|${cur_vp}|${ratio}|${orient_lock}|${fps_ov}|${hap_en}|${SFOS_CUTOUTS}|${SFOS_ROUNDED_CORNERS}|${refresh_mhz}"
+
+    # 1. Persist vendor-variant dconf defaults whenever geometry signature changes
+    if [ "$cur_sig" != "$LAST_VENDOR_SIG" ]; then
+        mkdir -p /etc/dconf/db/vendor-variant.d
+        local tmp_dconf=""
+        tmp_dconf="$(mktemp /etc/dconf/db/vendor-variant.d/.90-droidspaces.XXXXXX)" || return 1
+        {
+            printf '[lipstick]\n'
+            printf "orientationLock='%s'\n\n" "$orient_lock"
+            printf '[desktop/lipstick-jolla-home]\n'
+            printf 'allow_homescreen_rotation=true\n\n'
+            printf '[desktop/sailfish/silica]\n'
+            printf 'auto_scale_values=true\n'
+            printf 'theme_pixel_ratio=%s\n' "$ratio"
+            printf "size_category='%s'\n" "$size_cat"
+            printf "theme_icon_subdir='%s'\n" "$icon_sub"
+            if [ -n "$SFOS_CUTOUTS" ]; then
+                printf 'cutouts=%s\n' "$SFOS_CUTOUTS"
+            fi
+            if [ -n "$SFOS_ROUNDED_CORNERS" ]; then
+                printf 'rounded_corners=%s\n' "$SFOS_ROUNDED_CORNERS"
+            fi
+            if [ "$fps_ov" = "1" ]; then
+                printf '\n[desktop/jolla]\n'
+                printf "silica_framerate='simple'\n"
+            fi
+        } > "$tmp_dconf" && chmod 0644 "$tmp_dconf" && mv -f "$tmp_dconf" "$DCONF_VENDOR" || rm -f "$tmp_dconf"
+        dconf update >/dev/null 2>&1 || true
+        LAST_VENDOR_SIG="$cur_sig"
+
+        # Pre-seed viewport stamp before Lipstick's initial boot so boot never double-restarts Lipstick
+        if [ -n "$SFOS_VIEWPORT_W" ] && [ -n "$SFOS_VIEWPORT_H" ] && [ ! -f "$LIPSTICK_VP_STAMP" ]; then
+            if ! pgrep -x lipstick >/dev/null 2>&1; then
+                mkdir -p /run/sfos-anland
+                chown -h 0:100000 /run/sfos-anland 2>/dev/null || true
+                chmod 0750 /run/sfos-anland 2>/dev/null || true
+                printf '%s' "$cur_vp" > "$LIPSTICK_VP_STAMP"
+            fi
+        fi
+
+        printf 'sfos-display-geometry: applied mode=%s vp=%s hz=%s ratio=%s fps=%s rot=%s hap=%s cutouts=%s corners=%s\n' \
+            "${SFOS_DISPLAY_MODE:-default}" "$cur_vp" "$(( refresh_mhz / 1000 ))" "$ratio" \
+            "$fps_ov" "$auto_rot" "$hap_en" "${SFOS_CUTOUTS:-none}" "${SFOS_ROUNDED_CORNERS:-none}"
+    fi
+
+    # 2. Push live updates into defaultuser's running dconf-service as soon as user_bus_socket is ready
+    if [ "$has_user_bus" -eq 1 ] && [ "$cur_sig" != "$LAST_DCONF_SIG" ]; then
+        if run_as_defaultuser /bin/sh -c '
+            dconf write /lipstick/orientationLock "'\''$7'\''" >/dev/null 2>&1 || exit 1
+            dconf write /desktop/sailfish/silica/auto_scale_values true >/dev/null 2>&1 || true
+            dconf write /desktop/sailfish/silica/theme_icon_subdir "'\''$5'\''" >/dev/null 2>&1 || true
+            dconf write /desktop/sailfish/silica/theme_pixel_ratio "$1" >/dev/null 2>&1 || true
+            dconf write /desktop/sailfish/silica/size_category "'\''$4'\''" >/dev/null 2>&1 || true
+            if [ -n "$2" ]; then
+                dconf write /desktop/sailfish/silica/cutouts "$2" >/dev/null 2>&1 || true
+            else
+                dconf reset /desktop/sailfish/silica/cutouts >/dev/null 2>&1 || true
+            fi
+            if [ -n "$3" ]; then
+                dconf write /desktop/sailfish/silica/rounded_corners "$3" >/dev/null 2>&1 || true
+            else
+                dconf reset /desktop/sailfish/silica/rounded_corners >/dev/null 2>&1 || true
+            fi
+            if [ "$6" = "1" ]; then
+                dconf write /desktop/jolla/silica_framerate "'\''simple'\''" >/dev/null 2>&1 || true
+            else
+                dconf reset /desktop/jolla/silica_framerate >/dev/null 2>&1 || true
+            fi
+            if [ -n "$8" ] && command -v profileclient >/dev/null 2>&1; then
+                profileclient -p general -v "touchscreen.vibration.level=$8" >/dev/null 2>&1 || true
+            fi
+        ' sh "$ratio" "$SFOS_CUTOUTS" "$SFOS_ROUNDED_CORNERS" "$size_cat" "$icon_sub" "$fps_ov" "$orient_lock" "$hap_en"; then
+            LAST_DCONF_SIG="$cur_sig"
+            LAST_HAP_VAL="$hap_en"
+        fi
+
+        # 3. Restart lipstick only if active viewport WxH / zoom changed after initial Lipstick start
+        mkdir -p /run/sfos-anland
+        local old_vp=""
+        if [ -f "$LIPSTICK_VP_STAMP" ] && [ ! -L "$LIPSTICK_VP_STAMP" ]; then
+            IFS= read -r old_vp < "$LIPSTICK_VP_STAMP" || true
+        fi
+        if [ -n "$SFOS_VIEWPORT_W" ] && [ -n "$SFOS_VIEWPORT_H" ] && [ "$cur_vp" != "$old_vp" ]; then
+            printf '%s' "$cur_vp" > "$LIPSTICK_VP_STAMP"
+            if [ -n "$old_vp" ] || pgrep -x lipstick >/dev/null 2>&1; then
+                printf 'sfos-display-geometry: viewport changed (%s -> %s), restarting lipstick\n' "${old_vp:-boot}" "$cur_vp"
+                run_as_defaultuser /bin/sh -c '
+                    systemctl --user reset-failed lipstick.service 2>/dev/null || true
+                    systemctl --user restart lipstick.service
+                    pkill -u defaultuser -f "/usr/libexec/mapplauncherd/[b]ooster-" 2>/dev/null || true
+                    systemctl --user reset-failed 2>/dev/null || true
+                    systemctl --user restart booster-silica-session.service booster-silica-qt5.service booster-silica-media.service 2>/dev/null || true
+                    systemctl --user start booster-silica-media@jolla-camera.service booster-silica-media@jolla-camera-lockscreen.service booster-browser@sailfish-browser.service 2>/dev/null || true
+                ' >/dev/null 2>&1 || true
+                dbus-send --system --type=method_call --dest=com.nokia.mce /com/nokia/mce/request com.nokia.mce.request.req_display_state_on >/dev/null 2>&1 || true
+                dbus-send --system --type=method_call --dest=com.nokia.mce /com/nokia/mce/request com.nokia.mce.request.req_tklock_mode_change string:"unlocked" >/dev/null 2>&1 || true
+                ensure_active_seat0_session
+            fi
+        fi
+    fi
+}
+
+ensure_polkit_packagekit() {
+    local prule="/etc/polkit-1/rules.d/50-droidspaces-packagekit.rules"
+    if [ ! -s "$prule" ] || grep -q 'indexOf("org.freedesktop.packagekit.")' "$prule" 2>/dev/null; then
+        mkdir -p /etc/polkit-1/rules.d
+        local tmp_rule=""
+        tmp_rule="$(mktemp /etc/polkit-1/rules.d/.50-droidspaces-pk.XXXXXX)" || return 0
+        cat << 'EOF' > "$tmp_rule"
+polkit.addRule(function(action, subject) {
+    if (subject.user === "defaultuser" || subject.isInGroup("privileged")) {
+        if (action.id === "org.freedesktop.packagekit.system-sources-refresh" ||
+            action.id === "org.freedesktop.packagekit.package-install" ||
+            action.id === "org.freedesktop.packagekit.package-remove" ||
+            action.id === "org.freedesktop.packagekit.package-reinstall" ||
+            action.id === "org.freedesktop.packagekit.system-update") {
+            return polkit.Result.YES;
+        }
+    }
+});
+EOF
+        chmod 0644 "$tmp_rule" && mv -f "$tmp_rule" "$prule" || rm -f "$tmp_rule"
+    fi
+}
+
+write_file_if_changed() {
+    local tmp_src="$1"
+    local dst="$2"
+    local mode="${3:-0644}"
+    if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$tmp_src" "$dst" 2>/dev/null; then
+        rm -f "$tmp_src"
+        return 1
+    fi
+    [ -L "$dst" ] && rm -f "$dst"
+    chmod "$mode" "$tmp_src" || { rm -f "$tmp_src"; return 1; }
+    if ! mv -f "$tmp_src" "$dst" 2>/dev/null; then
+        # Handle single-file bind mounts (e.g. container resolv.conf where rename returns EBUSY)
+        if [ -f "$dst" ] && [ ! -L "$dst" ] && cat "$tmp_src" > "$dst" 2>/dev/null; then
+            chmod "$mode" "$dst" 2>/dev/null || true
+            rm -f "$tmp_src"
+            return 0
+        fi
+        rm -f "$tmp_src"
+        return 1
+    fi
+    return 0
+}
+
+ensure_device_identity() {
+    local force_read="${1:-0}"
+    [ -f "$DEV_INFO_FILE" ] && [ ! -L "$DEV_INFO_FILE" ] && [ -r "$DEV_INFO_FILE" ] || return 0
+
+    if [ "$force_read" != "1" ] && [ -e "$DEV_MTIME_STAMP" ] && [ ! "$DEV_INFO_FILE" -nt "$DEV_MTIME_STAMP" ]; then
+        return 0
+    fi
+    : > "$DEV_MTIME_STAMP"
+
+    parse_device_info_env "$DEV_INFO_FILE"
+
+    local mfg="${DEVICE_MANUFACTURER:-Android}"
+    local pretty="${DEVICE_PRETTY_NAME:-${DEVICE_MODEL:-Android Device}}"
+    local model="${DEVICE_MODEL:-$pretty}"
+    local code="${DEVICE_CODE:-android}"
+    local soc="${DEVICE_SOC:-arm64}"
+    local serial="${DEVICE_SERIAL:-}"
+    local cur_dev_sig="${mfg}|${pretty}|${model}|${code}|${soc}|${serial}"
+    [ "$cur_dev_sig" = "$LAST_DEV_SIG" ] && return 0
+
+    local vendor_low
+    vendor_low="$(printf '%s' "$mfg" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_-')"
+    [ -n "$vendor_low" ] || vendor_low="android"
+
+    local changed=0
+    local tmp_hw=""
+    tmp_hw="$(mktemp /etc/.hw-release.XXXXXX)" || return 0
+    {
+        printf 'NAME="%s"\n' "$pretty"
+        printf 'ID=%s\n' "$code"
+        printf 'MER_HA_DEVICE=%s\n' "$code"
+        printf 'MER_HA_VENDOR=%s\n' "$vendor_low"
+        printf 'VERSION="Droidspaces 5.2 (%s)"\n' "$soc"
+        printf 'VERSION_ID=5.2.0.22\n'
+        printf 'PRETTY_NAME="%s (%s)"\n' "$pretty" "$model"
+    } > "$tmp_hw"
+    if write_file_if_changed "$tmp_hw" /etc/hw-release 0644; then
+        changed=1
+    fi
+
+    mkdir -p /usr/share/ssu/board-mappings.d
+    local tmp_ini=""
+    tmp_ini="$(mktemp /usr/share/ssu/board-mappings.d/.90-droidspaces.ini.XXXXXX)" || return 0
+    {
+        printf '[hwrelease.device]\n'
+        printf 'ginkgo=%s\n\n' "$code"
+        printf '[arch.equals]\n'
+        printf 'ginkgo=aarch64\n\n'
+        printf '[variants]\n'
+        printf 'ginkgo=ginkgo\n'
+        [ "$code" != "ginkgo" ] && printf '%s=%s\n' "$code" "$code"
+        printf '\n[ginkgo]\n'
+        printf 'arch=aarch64\n'
+        printf 'family=droidspaces\n'
+        printf 'deviceManufacturer=%s\n' "$mfg"
+        printf 'prettyModel=%s\n' "$pretty"
+        printf 'deviceDesignation=ginkgo\n'
+        printf 'img-arch=aarch64\n'
+        printf 'img-type=fs\n\n'
+        printf '[var-ginkgo]\n'
+        printf 'vendor=%s\n' "$mfg"
+        printf 'maintainer=droidspaces\n'
+        if [ "$code" != "ginkgo" ]; then
+            printf '\n[%s]\n' "$code"
+            printf 'arch=aarch64\n'
+            printf 'family=droidspaces\n'
+            printf 'deviceManufacturer=%s\n' "$mfg"
+            printf 'prettyModel=%s\n' "$pretty"
+            printf 'deviceDesignation=%s\n' "$model"
+            printf 'img-arch=aarch64\n'
+            printf 'img-type=fs\n'
+        fi
+    } > "$tmp_ini"
+    if write_file_if_changed "$tmp_ini" /usr/share/ssu/board-mappings.d/90-droidspaces.ini 0644; then
+        changed=1
+    fi
+
+    if [ -n "$serial" ]; then
+        mkdir -p /run/config /config/serial
+        local tmp_s1 tmp_s2
+        tmp_s1="$(mktemp /run/config/.serial.XXXXXX)" || tmp_s1=""
+        if [ -n "$tmp_s1" ]; then
+            printf '%s\n' "$serial" > "$tmp_s1"
+            write_file_if_changed "$tmp_s1" /run/config/serial 0644 || true
+        fi
+        tmp_s2="$(mktemp /config/serial/.serial.XXXXXX)" || tmp_s2=""
+        if [ -n "$tmp_s2" ]; then
+            printf '%s\n' "$serial" > "$tmp_s2"
+            write_file_if_changed "$tmp_s2" /config/serial/serial.txt 0644 || true
+        fi
+    fi
+
+    if [ "$changed" -eq 1 ]; then
+        # Defer ssud restart if libzypp / PackageKit holds an active transaction lock
+        if [ -f /var/run/zypp.pid ] || [ -f /run/zypp.pid ]; then
+            rm -f "$DEV_MTIME_STAMP"
+            return 0
+        fi
+        rm -f /var/cache/ssu/board-mappings.ini 2>/dev/null || true
+        pkill -x ssud 2>/dev/null || true
+        if command -v ssu >/dev/null 2>&1; then
+            ssu ur >/dev/null 2>&1 || true
+        fi
+        printf 'sfos-display-geometry: synced device identity mfg=%s pretty=%s model=%s code=%s\n' \
+            "$mfg" "$pretty" "$model" "$code"
+    fi
+    LAST_DEV_SIG="$cur_dev_sig"
+}
+
+ensure_maliit_keyboard() {
+    if [ -f /usr/lib64/maliit/plugins/jolla-keyboard.qml ]; then
+        run_as_defaultuser /bin/sh -c '
+            if [ -L "$HOME/.config/systemd/user/maliit-server.service" ]; then
+                rm -f "$HOME/.config/systemd/user/maliit-server.service"
+            fi
+            mconf="$HOME/.config/maliit.org/server.conf"
+            if [ ! -s "$mconf" ] || ! grep -q "jolla-keyboard.qml" "$mconf" 2>/dev/null; then
+                mkdir -p "$HOME/.config/maliit.org"
+                tmpf="$(mktemp "$HOME/.config/maliit.org/.server.conf.XXXXXX")" || exit 0
+                cat << "EOF" > "$tmpf"
+[maliit]
+onscreen\active=jolla-keyboard.qml:en.qml
+onscreen\enabled=jolla-keyboard.qml:, jolla-keyboard.qml:en.qml
+EOF
+                chmod 0644 "$tmpf" && mv -f "$tmpf" "$mconf" || rm -f "$tmpf"
+            fi
+        ' 2>/dev/null || true
+    fi
+}
+
+check_eth0_route_fast() {
+    [ -r /proc/net/route ] || return 1
+    local iface dest rest
+    while read -r iface dest rest; do
+        if [ "$iface" = "eth0" ] && [ "$dest" = "00000000" ]; then
+            return 0
+        fi
+    done < /proc/net/route
+    return 1
+}
+
+ensure_eth0_network() {
+    if check_eth0_route_fast; then
+        return 0
+    fi
+    if ip link show eth0 >/dev/null 2>&1; then
+        if ! ip -4 addr show dev eth0 2>/dev/null | grep -q 'inet '; then
+            local nat_ip="172.28.155.221"
+            if [ -r /run/droidspaces/container.config ]; then
+                local cfg_ip
+                cfg_ip="$(awk -F= '/^static_nat_ip=/ {print $2; exit}' /run/droidspaces/container.config | tr -cd '0-9.')"
+                is_valid_ipv4 "$cfg_ip" && nat_ip="$cfg_ip"
+            fi
+            ip link set eth0 up 2>/dev/null || true
+            ip addr replace "${nat_ip}/16" dev eth0 2>/dev/null || true
+        fi
+        if ! ip -4 route show default 2>/dev/null | grep -q 'via '; then
+            ip route replace default via 172.28.0.1 dev eth0 2>/dev/null || true
+        fi
+        if ! ip -6 route show default 2>/dev/null | grep -q 'via '; then
+            if [ -w /proc/sys/net/ipv6/conf/eth0/disable_ipv6 ]; then
+                printf '1\n' > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null || true
+            fi
+        fi
+    fi
+}
+
+ensure_network_and_timezone() {
+    local force_read="${1:-0}"
+    NET_TICK=$((NET_TICK + 1))
+    if [ "$force_read" = "1" ] || [ "$NET_TICK" -ge 30 ]; then
+        NET_TICK=0
+        ensure_eth0_network
+    fi
+
+    [ -f "$NET_STATE_FILE" ] && [ ! -L "$NET_STATE_FILE" ] && [ -r "$NET_STATE_FILE" ] || return 0
+    if [ "$force_read" != "1" ] && [ -e "$NET_MTIME_STAMP" ] && [ ! "$NET_STATE_FILE" -nt "$NET_MTIME_STAMP" ]; then
+        return 0
+    fi
+    : > "$NET_MTIME_STAMP"
+
+    local dns_line="" tz_line="" nline
+    while IFS= read -r nline || [ -n "$nline" ]; do
+        nline="${nline%"$CR"}"
+        case "$nline" in
+            DNS=*)
+                [ -z "$dns_line" ] && dns_line="${nline#DNS=}"
+                ;;
+            TIMEZONE=*)
+                [ -z "$tz_line" ] && tz_line="${nline#TIMEZONE=}"
+                ;;
+            SCAN*)
+                break
+                ;;
+        esac
+    done < "$NET_STATE_FILE"
+
+    if [ -n "$dns_line" ] && [ "$dns_line" != "$LAST_DNS" ]; then
+        local valid_ns="" old_ifs ns
+        old_ifs="$IFS"
+        IFS=','
+        set -f
+        # shellcheck disable=SC2086
+        for ns in $dns_line; do
+            if is_valid_ip "$ns"; then
+                valid_ns="${valid_ns}nameserver ${ns}${NL}"
+            fi
+        done
+        set +f
+        IFS="$old_ifs"
+
+        if [ -n "$valid_ns" ]; then
+            local prev_dns="$LAST_DNS"
+            LAST_DNS="$dns_line"
+            local rdir="/etc" rdst="/etc/resolv.conf"
+            if [ -d /run/droidspaces ] && [ ! -L /run/droidspaces ]; then
+                rdir="/run/droidspaces"
+                rdst="/run/droidspaces/resolv.conf"
+            fi
+            local tmp_res=""
+            tmp_res="$(mktemp "$rdir/.resolv.conf.XXXXXX")" || tmp_res=""
+            if [ -n "$tmp_res" ]; then
+                printf '%s' "$valid_ns" > "$tmp_res"
+                if write_file_if_changed "$tmp_res" "$rdst" 0644; then
+                    if [ -n "$prev_dns" ] && resolve_user_bus_socket >/dev/null 2>&1; then
+                        run_as_defaultuser /usr/bin/systemctl --user restart booster-browser@sailfish-browser.service >/dev/null 2>&1 || true
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    if [ -n "$tz_line" ] && [ "$tz_line" != "$LAST_TZ" ] && is_valid_timezone "$tz_line"; then
+        LAST_TZ="$tz_line"
+        local cur_tz=""
+        [ -L /var/lib/timed/localtime ] && cur_tz="$(readlink /var/lib/timed/localtime 2>/dev/null || true)"
+        if [ "$cur_tz" != "/usr/share/zoneinfo/$tz_line" ]; then
+            mkdir -p /var/lib/timed/shared_settings
+            ln -sfn "/usr/share/zoneinfo/$tz_line" /var/lib/timed/localtime
+            ln -sfn /var/lib/timed/localtime /etc/localtime
+            local tmp_tz=""
+            tmp_tz="$(mktemp /var/lib/timed/shared_settings/.settings.data.XXXXXX)" || tmp_tz=""
+            if [ -n "$tmp_tz" ]; then
+                {
+                    printf 'cellular_zone = { value = "%s" },\n' "$tz_line"
+                    printf 'format_24 = 1,\n'
+                    printf 'local_cellular = 0,\n'
+                    printf 'manual_zone = { value = "%s" },\n' "$tz_line"
+                    printf 'time_nitz = 0\n.\n'
+                } > "$tmp_tz"
+                chown -h 100000:990 "$tmp_tz" 2>/dev/null || true
+                chmod 0644 "$tmp_tz"
+                mv -f "$tmp_tz" /var/lib/timed/shared_settings/settings.data
+                pkill -u defaultuser -x timed 2>/dev/null || true
+            fi
+        fi
+    fi
+}
+
+ensure_silica_theme_dirs
+ensure_active_seat0_session
+ensure_maliit_keyboard
+ensure_polkit_packagekit
+ensure_device_identity 1
+ensure_network_and_timezone 1
+
+if [ "${1:-}" = "--once" ]; then
+    apply_geometry 1
+    ensure_active_seat0_session
+    ensure_maliit_keyboard
+    ensure_polkit_packagekit
+    ensure_device_identity 1
+    ensure_network_and_timezone 1
+    exit 0
+fi
+
+apply_geometry 1
+
+# Open a private self-FIFO on fd 9 so `read -t 1` sleeps inside the shell builtin with 0 child forks
+WAIT_FIFO="$STAMP_DIR/wait.fifo"
+if [ -L "$WAIT_FIFO" ] || { [ -e "$WAIT_FIFO" ] && [ ! -p "$WAIT_FIFO" ]; }; then
+    rm -f "$WAIT_FIFO"
+fi
+[ -p "$WAIT_FIFO" ] || mkfifo -m 0600 "$WAIT_FIFO" 2>/dev/null || true
+if [ -p "$WAIT_FIFO" ]; then
+    exec 9<>"$WAIT_FIFO"
+fi
+
+while true; do
+    ensure_active_seat0_session
+    ensure_device_identity 0
+    ensure_network_and_timezone 0
+    apply_geometry 0
+    if [ -p "$WAIT_FIFO" ]; then
+        read -r -t 1 _ <&9 || true
+    else
+        sleep 1
+    fi
+done

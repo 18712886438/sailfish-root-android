@@ -1,0 +1,16 @@
+[Unit]
+Description=Sailfish OS Android V4L2 Loopback Camera Feeder (lens %i -> /dev/video1%i)
+After=local-fs.target
+ConditionPathExists=/dev/video1%i
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/sfos-v4l2-feeder /dev/video1%i %i
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target graphical.target

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sfos_shortcut_display_settings">Tela e gestos</string>
+    <string name="sfos_shortcut_display_settings_long">Tela e gestos do Sailfish</string>
+
+    <string name="sfos_display_title">Tela e gestos do Sailfish</string>
+    <string name="sfos_display_subtitle">Área segura do recorte, gesto lateral para o alternador, FPS e vibração</string>
+
+    <string name="sfos_section_framing">Enquadramento e área segura</string>
+    <string name="sfos_toggle_fullscreen">Tela cheia de borda a borda</string>
+    <string name="sfos_toggle_avoid_top">Evitar recorte superior e barra de status</string>
+    <string name="sfos_toggle_avoid_bottom">Evitar barra de navegação inferior</string>
+    <string name="sfos_toggle_square_corners">Recuar cantos arredondados da tela</string>
+    <string name="sfos_toggle_sync_dconf">Sincronizar recorte e cantos com o Silica</string>
+
+    <string name="sfos_section_gestures">Gesto voltar lateral e alternador do Sailfish</string>
+    <string name="sfos_toggle_block_back">Interceptar gestos de voltar nas bordas laterais</string>
+    <string name="sfos_toggle_edge_switcher">Gesto lateral minimiza para o alternador do Sailfish</string>
+    <string name="sfos_gesture_ratio_fmt">Proporção interceptada: centro %1$d%% (%2$d%% topo/base Voltar do Android)</string>
+    <string name="sfos_gesture_ratio_full" formatted="false">Proporção interceptada: 100% (altura total nas laterais)</string>
+    <string name="sfos_gesture_ratio_off">Exclusão lateral: desativada (Voltar padrão do Android)</string>
+    <string name="sfos_gesture_legend">■ Ciano: zona do alternador Sailfish (arraste a barra ou a prévia)   ■ Âmbar: gestos do sistema Android</string>
+    <string name="sfos_preview_canvas_middle">Centro %1$d%%</string>
+    <string name="sfos_preview_canvas_sub">Zona do alternador Sailfish</string>
+    <string name="sfos_preview_canvas_reserve">%1$d%% topo/base</string>
+    <string name="sfos_preview_canvas_full">Altura total interceptada</string>
+    <string name="sfos_preview_canvas_off_title">Interceptação desativada</string>
+    <string name="sfos_preview_canvas_off_sub">Voltar do Android ativo</string>
+    <string name="sfos_viewport_preview_fmt">Prévia da janela: %1$d × %2$d px (escala %3$.2fx • %4$s)</string>
+
+    <string name="sfos_section_system">Sobreposição do Lipstick e hardware</string>
+    <string name="sfos_toggle_fps_hud">Contador de FPS nativo do Lipstick</string>
+    <string name="sfos_toggle_fps_hud_desc">Alterna em tempo real o contador de quadros integrado do Silica</string>
+    <string name="sfos_toggle_auto_rotate">Rotação automática</string>
+    <string name="sfos_toggle_haptics">Vibração e resposta tátil</string>
+    <string name="sfos_toggle_brightness_sync">Sincronizar brilho da tela com o Sailfish</string>
+    <string name="sfos_toggle_clipboard_sync">Sincronizar área de transferência ao focar a janela</string>
+
+    <string name="sfos_btn_save">Salvar e aplicar</string>
+    <string name="sfos_btn_reset">Restaurar padrão</string>
+    <string name="sfos_saved_toast">Configurações de tela salvas e aplicadas.</string>
+    <string name="sfos_saved_restart_toast">Salvo. Geometria sincronizada com o Sailfish.</string>
+    <string name="sfos_save_failed_toast">Falha ao salvar as configurações.</string>
+
+    <string name="sfos_settings_cutout_header">Recorte / cantos arredondados / área segura do Sailfish</string>
+    <string name="sfos_mode_fullscreen_cutout">Tela cheia + área segura nativa do Silica (recomendado)</string>
+    <string name="sfos_mode_avoid_top">Evitar recorte superior (faixa preta OLED superior)</string>
+    <string name="sfos_mode_avoid_bottom">Evitar barra inferior (faixa preta OLED inferior)</string>
+    <string name="sfos_mode_avoid_both">Evitar topo e base (quadro retangular)</string>
+    <string name="sfos_settings_square_corners">Cantos retos (recuar pelo raio dos cantos para evitar cortes)</string>
+    <string name="sfos_settings_sync_dconf">Sincronizar recorte e cantos em tempo real com o dconf do Silica</string>
+    <string name="sfos_settings_block_back">Bloquear gesto lateral de voltar do Android (proteger gestos do Sailfish)</string>
+
+    <string name="sfos_launcher_title">Sailfish OS 5.2 • Droidspaces</string>
+    <string name="sfos_launcher_subtitle">KernelSU Root • LKM reforçado SCT/Inline • Anland V3 zero-copy</string>
+    <string name="sfos_launcher_lkm_header">Módulo de kernel reforçado (droidspaces_core.ko)</string>
+    <string name="sfos_launcher_lkm_checking_detail">Verificando módulo do kernel e estado do kCFI…</string>
+    <string name="sfos_launcher_sfos_header">Contêiner Sailfish OS 5.2 (systemd PID 1)</string>
+    <string name="sfos_launcher_sfos_checking_detail">Verificando contêiner Droidspaces e Anland V3…</string>
+    <string name="sfos_launcher_badge_checking">VERIFICANDO</string>
+    <string name="sfos_launcher_badge_no_root">SEM ROOT</string>
+    <string name="sfos_launcher_badge_unavailable">INDISPONÍVEL</string>
+    <string name="sfos_launcher_badge_lkm_active">ATIVO • kCFI ON</string>
+    <string name="sfos_launcher_badge_lkm_not_loaded">NÃO CARREGADO</string>
+    <string name="sfos_launcher_badge_running_lipstick">ATIVO • LIPSTICK</string>
+    <string name="sfos_launcher_badge_booting">INICIANDO</string>
+    <string name="sfos_launcher_badge_stopped">PARADO</string>
+    <string name="sfos_launcher_badge_no_rootfs">SEM ROOTFS</string>
+    <string name="sfos_launcher_btn_start_enter">Iniciar e entrar no Sailfish OS</string>
+    <string name="sfos_launcher_btn_enter_fullscreen">Entrar no Sailfish OS em tela cheia</string>
+    <string name="sfos_launcher_btn_enter_display">Abrir tela</string>
+    <string name="sfos_launcher_btn_stop">Parar contêiner</string>
+    <string name="sfos_launcher_btn_load_lkm">Carregar LKM / Verificar</string>
+    <string name="sfos_launcher_btn_self_test">Executar autoteste</string>
+    <string name="sfos_launcher_btn_display_settings">Tela e gestos</string>
+    <string name="sfos_launcher_btn_anland_prefs">Opções do Anland</string>
+    <string name="sfos_launcher_console_header">Console Root de telemetria e benchmark</string>
+    <string name="sfos_launcher_console_ready">Pronto. Toque em \'Iniciar e entrar no Sailfish OS\' ou \'Executar autoteste\'.\n</string>
+    <string name="sfos_launcher_act_booting">Iniciando Sailfish OS 5.2…</string>
+    <string name="sfos_launcher_act_stopping">Parando Sailfish OS…</string>
+    <string name="sfos_launcher_act_loading_lkm">Carregando LKM reforçado e verificando…</string>
+    <string name="sfos_launcher_act_running_bench">Executando benchmark funcional e de latência do LKM…</string>
+    <string name="sfos_launcher_toast_sock_not_ready">Socket do Anland não está pronto — verifique o log</string>
+    <string name="sfos_launcher_toast_not_running">O contêiner ainda não está em execução</string>
+    <string name="sfos_launcher_no_root_detail">Falha na verificação de root (conceda permissão no KernelSU/Magisk).</string>
+    <string name="sfos_launcher_lkm_active_fmt">Kernel: %1$s\nHooks: sys_call_table=%2$d | inline=%3$d | kprobe=%4$d\nkCFI estrito intacto (zero hk_cfi_bypass)</string>
+    <string name="sfos_launcher_lkm_unloaded_fmt">Kernel: %1$s\nToque em \'Carregar LKM / Verificar\' ou \'Iniciar e entrar no Sailfish OS\'.</string>
+    <string name="sfos_launcher_sfos_running_fmt">PID 1 (systemd): %1$s | Ponte: %2$s | Lipstick: %3$s\nGPU / Tela: %4$s\nSocket Anland V3: %5$s</string>
+    <string name="sfos_launcher_state_up">ATIVO</string>
+    <string name="sfos_launcher_state_starting">iniciando</string>
+    <string name="sfos_launcher_state_pending">(pendente)</string>
+    <string name="sfos_launcher_sfos_ready_detail">Rootfs do Sailfish OS 5.2.0.22 pronto. Toque em Iniciar.</string>
+    <string name="sfos_launcher_sfos_missing_detail">Rootfs não encontrado em /data/local/Droidspaces/Containers/sailfish/rootfs</string>
+    <string name="sfos_socket_invalid_toast">Caminho de socket não confiável rejeitado</string>
+</resources>

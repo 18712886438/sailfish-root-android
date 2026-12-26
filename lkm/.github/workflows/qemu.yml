@@ -1,0 +1,611 @@
+name: QEMU boot smoke test
+run-name: QEMU smoke · ${{ inputs.kmi || 'all' }}
+
+# CI-only workflow: build the modules for one KMI, boot that KMI's DDK kernel
+# under QEMU with the modules in the initramfs, and check that they load.
+# It never packages a module zip and never publishes anything.
+#
+# Build and test only: build one KMI's modules, boot the Image built from the same DDK
+# kernel tree in QEMU, and let init in the initramfs insmod each one and check results.
+# No module zip, nothing published.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kmi:
+        description: '要测的 KMI / KMI to test'
+        required: false
+        type: string
+        default: 'android14-6.1'
+      ddk_release:
+        description: 'DDK 镜像 release 标签 / DDK image release tag'
+        required: false
+        type: string
+        default: '20260828'
+      module_params:
+        description: '传给 droidspaces_core 的模块参数 / module parameters for droidspaces_core'
+        required: false
+        type: string
+        default: ''
+      drop_versions:
+        description: '先去掉 __versions 再加载（单二进制支柱 3）/ Drop __versions before loading'
+        required: false
+        type: string
+        default: '0'
+      cross_from:
+        description: '跨 KMI 实测的源 KMI（空=不测）/ Source KMI for the cross-KMI trial (empty = skip)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qemu-${{ inputs.kmi }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Resolve KMI matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+      first: ${{ steps.set.outputs.first }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Compute KMI matrix
+        id: set
+        env:
+          REQUESTED: ${{ inputs.kmi }}
+        run: |
+          set -euo pipefail
+          json=$(python3 scripts/make_matrix.py "$REQUESTED")
+          echo "matrix=$json" >> "$GITHUB_OUTPUT"
+          echo "first=$(printf '%s' "$json" | python3 -c 'import json,sys;print(json.load(sys.stdin)["kmi"][0])')" >> "$GITHUB_OUTPUT"
+          echo "KMI matrix: $json"
+
+  build-image:
+    name: Build modules + kernel image (${{ matrix.kmi }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-${{ inputs.ddk_release }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compile modules
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -uo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          test -d "$KDIR" || { echo "::error::DDK 目录不存在 / DDK dir missing: $KDIR"; ls /opt/ddk/kdir; exit 1; }
+          chmod +x "$GITHUB_WORKSPACE/scripts/build_modules.sh"
+          bash "$GITHUB_WORKSPACE/scripts/build_modules.sh" \
+            "$KMI" "$KDIR" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/out"
+
+      - name: Locate kernel image
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -uo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          mkdir -p "$GITHUB_WORKSPACE/qemu-out"
+          echo "=== KDIR contents (top level) ==="
+          ls -la "$KDIR" | head -40 || true
+          echo "=== arch/arm64/boot ==="
+          ls -la "$KDIR/arch/arm64/boot" 2>/dev/null | head -20 || echo "(missing)"
+          echo "=== vmlinux / System.map ==="
+          ls -la "$KDIR/vmlinux" "$KDIR/System.map" 2>/dev/null || true
+          echo "=== relevant .config ==="
+          grep -E '^CONFIG_(MODULES|MODULE_SIG|MODULE_SIG_FORCE|MODULE_SIG_ALL|MODVERSIONS|DEVTMPFS|BLK_DEV_INITRD|SERIAL_AMBA_PL011|SERIAL_AMBA_PL011_CONSOLE|KALLSYMS|KPROBES|STRICT_MODULE_RWX|MODULE_UNLOAD)=' \
+               "$KDIR/.config" || echo "no .config"
+
+          IMG=""
+          if [ -f "$KDIR/arch/arm64/boot/Image" ]; then
+            IMG="$KDIR/arch/arm64/boot/Image"
+          elif [ -f "$KDIR/arch/arm64/boot/Image.gz" ]; then
+            gunzip -c "$KDIR/arch/arm64/boot/Image.gz" > "$GITHUB_WORKSPACE/qemu-out/Image"
+            IMG="$GITHUB_WORKSPACE/qemu-out/Image"
+          elif [ -f "$KDIR/vmlinux" ]; then
+            # The DDK only ships the linked vmlinux, not arch/arm64/boot/Image.
+            # Image is just an objcopy of vmlinux (arch/arm64/boot/Makefile),
+            # so do that step directly instead of triggering a full kernel rebuild.
+            #
+            # The DDK ships a linked vmlinux but no arch/arm64/boot/Image.
+            # Image is just an objcopy of vmlinux (arch/arm64/boot/Makefile),
+            # so do that directly instead of triggering a full rebuild.
+            llvm-objcopy -O binary -R .note -R .note.gnu.build-id -R .comment -S \
+              "$KDIR/vmlinux" "$GITHUB_WORKSPACE/qemu-out/Image"
+            IMG="$GITHUB_WORKSPACE/qemu-out/Image"
+          fi
+          if [ ! -f "$IMG" ]; then
+            echo "::error::DDK 树里没有可启动的内核镜像 / no bootable kernel Image in the DDK tree"
+            exit 1
+          fi
+          if [ "$IMG" != "$GITHUB_WORKSPACE/qemu-out/Image" ]; then
+            cp "$IMG" "$GITHUB_WORKSPACE/qemu-out/Image"
+          fi
+          ls -la "$GITHUB_WORKSPACE/qemu-out/Image"
+
+      - name: Build kprobe coverage probe
+        # Non-blocking: check the QEMU boot result first; probe compile errors are still in the log.
+        # Not fatal: the boot result is the primary signal, probe compile
+        # errors are still visible in the log.
+        continue-on-error: true
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -euxo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          rm -rf /tmp/probe && mkdir -p /tmp/probe
+          cp -r "$GITHUB_WORKSPACE/src/hk" /tmp/probe/hk
+          cp "$GITHUB_WORKSPACE"/src/kprobe_probe/* /tmp/probe/
+          # The target list is compiled into the module: file names and module parameters have length
+          # limits and this list is far longer than both.
+          # The target list is compiled in: both a file name component and the
+          # kernel parameter buffer are far shorter than this list.
+          {
+            printf '#define KPROBE_TARGETS "'
+            # Covers three install entry points: hk's *_install / *_hook, and cgroup_limits'
+            # own ctl_probe_one wrapper (which does not go through hk_*_install).
+            # Three install entry points: hk's *_install / *_hook and
+            # cgroup_limits' own ctl_probe_one wrapper.
+            grep -rhoE '(hk_(inline|kprobe|kretprobe|patch|redir|sighook)_(install|hook)|ctl_probe_one)\([^)]*"[A-Za-z_][A-Za-z0-9_]*"' \
+              "$GITHUB_WORKSPACE/src" 2>/dev/null \
+              | grep -oE '"[A-Za-z_][A-Za-z0-9_]*"' | tr -d '"' | sort -u | paste -sd, - | tr -d '\n' || true
+            printf '"\n'
+          } > /tmp/probe/targets.h
+          wc -c /tmp/probe/targets.h
+          make -C "$KDIR" M=/tmp/probe modules -j"$(nproc)" 2>&1 | tail -n 30
+          ls -la /tmp/probe/kprobe_probe.ko
+          # Disassemble to confirm __nocfi really removed the KCFI check (no hash compare before blr).
+          # Disassemble the wrappers: a KCFI check compares the target's hash
+          # right before the indirect branch, so a clean blr means __nocfi took.
+          # Print up to the next symbol (objdump separates functions with blank lines; cutting at any blank line misses blr).
+          # Print up to the next symbol: objdump separates functions with blank
+          # lines, so cutting at the first blank line hides the indirect branch.
+          dump_fn() {
+            _file="$1"; _sym="$2"
+            echo "=== $(basename "$_file"): $_sym ==="
+            llvm-objdump -d "$_file" | awk -v s="<$_sym>:" '
+              $0 ~ s { f = 1 }
+              f && /^[0-9a-f]+ </ && $0 !~ s { exit }
+              f { print }' || true
+          }
+          for _f in "$GITHUB_WORKSPACE"/out/droidspaces_core-*.ko; do
+            [ -f "$_f" ] || continue
+            dump_fn "$_f" droid_lkm_devtmpfs_register
+          done
+
+      - name: Build ABI probe
+        # Non-blocking, like the kprobe probe; the Extract step judges the resolution result.
+        # Not fatal, same as the kprobe probe; the Extract step gates it.
+        continue-on-error: true
+        env:
+          KMI: ${{ matrix.kmi }}
+        run: |
+          set -euxo pipefail
+          KDIR="/opt/ddk/kdir/$KMI"
+          rm -rf /tmp/abi && mkdir -p /tmp/abi
+          # src/abi is the only source of the BTF parser; it is staged as ./abi for the build.
+          # src/abi is the only source of the BTF reader; stage it as ./abi.
+          cp -r "$GITHUB_WORKSPACE/src/abi" /tmp/abi/abi
+          cp "$GITHUB_WORKSPACE"/src/abi_probe/* /tmp/abi/
+          # No truncation: compile errors must be visible in full.
+          # No tail: every compile error must stay visible.
+          make -C "$KDIR" M=/tmp/abi modules -j"$(nproc)" 2>&1
+          ls -la /tmp/abi/abi_probe.ko
+
+      - name: Build init and initramfs
+        env:
+          DROP_VERSIONS: ${{ inputs.drop_versions }}
+        run: |
+          set -euxo pipefail
+          MODS="$GITHUB_WORKSPACE/qemu-mods"
+          rm -rf "$MODS" && mkdir -p "$MODS"
+          i=0
+          for f in "$GITHUB_WORKSPACE"/out/*.ko; do
+            n=$(basename "$f")
+            case "$n" in
+              *symcheck*) continue ;;
+            esac
+            case "$n" in
+              droidspaces_core-*)  p=02 ;;
+              vkms-*)              p=08 ;;
+              mali_nsfix-*)        p=09 ;;
+              *)                   i=$((i + 1)); p="9$i" ;;
+            esac
+            cp "$f" "$MODS/$p-$n"
+          done
+
+          # Optional: strip __versions before loading, to verify that loading without a CRC table works, the pillar of the single binary.
+          # vermagic is unchanged, so this still tests the same KMI.
+          # Optional: drop __versions before loading, to prove that pillar of
+          # the single-binary plan. The vermagic is untouched, so this is
+          # still a test against the same KMI.
+          if [ "${DROP_VERSIONS:-0}" = "1" ]; then
+            echo ">>> DROP_VERSIONS=1: neutralizing __versions in $MODS"
+            for _m in "$MODS"/*.ko; do
+              python3 "$GITHUB_WORKSPACE/tools/rewrite_ko.py" --drop-versions "$_m"
+            done
+          fi
+
+          # The kprobe coverage probe loads last (target list compiled into the module).
+          # The kprobe coverage probe loads last (the target list is compiled in).
+          if [ -f /tmp/probe/kprobe_probe.ko ]; then
+            # The part of the file name after the colon is passed as module parameters (scripts/qemu_init.c).
+            # sym_addrs= verifies that the install-time symbol table takes priority over every probe path:
+            # hk_fixture_symbol does not exist in the kernel at all.
+            # The part after the colon in the file name becomes the module
+            # parameters (scripts/qemu_init.c). sym_addrs= proves the
+            # install-time table wins over every probe path: the name does
+            # not exist in the kernel.
+            cp /tmp/probe/kprobe_probe.ko \
+              "$MODS/10-kprobe_probe.ko:sym_addrs=hk_fixture_symbol=0xffff0000000abcde"
+          fi
+          # The ABI probe depends on no other module, so it loads first.
+          # The ABI probe depends on nothing, so it loads first.
+          if [ -f /tmp/abi/abi_probe.ko ]; then
+            cp /tmp/abi/abi_probe.ko "$MODS/00-abi_probe.ko"
+          fi
+          ls -la "$MODS"
+
+          clang --target=aarch64-linux-gnu -O2 -ffreestanding -nostdlib -static \
+                -fno-stack-protector -fno-builtin -fno-pic -no-pie \
+                -o "$GITHUB_WORKSPACE/qemu-out/init" "$GITHUB_WORKSPACE/scripts/qemu_init.c"
+          file "$GITHUB_WORKSPACE/qemu-out/init" || true
+
+          python3 "$GITHUB_WORKSPACE/scripts/mk_qemu_initramfs.py" \
+            --init "$GITHUB_WORKSPACE/qemu-out/init" \
+            --mods "$MODS" \
+            --out "$GITHUB_WORKSPACE/qemu-out/initramfs.cpio.gz"
+
+          # The cross-KMI job reads the target kernel's vermagic from here.
+          # The cross-KMI job reads the target kernel's vermagic from here.
+          for _f in "$GITHUB_WORKSPACE"/out/*.ko; do
+            cp "$_f" "$GITHUB_WORKSPACE/qemu-out/vermagic-ref.ko"
+          # The functional VM job reuses this core module instead of rebuilding.
+          cp "$GITHUB_WORKSPACE/out/droidspaces_core-${{ matrix.kmi }}.ko" "$GITHUB_WORKSPACE/qemu-out/" 2>/dev/null || true
+            break
+          done
+
+      - name: Upload boot inputs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-${{ matrix.kmi }}
+          path: qemu-out/
+          if-no-files-found: warn
+
+  boot:
+    name: Boot under QEMU (${{ matrix.kmi }})
+    needs: [prepare, build-image]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download boot inputs
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-${{ matrix.kmi }}
+          path: qemu-out
+
+      - name: Install QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm
+
+      - name: Boot
+        run: |
+          set -uo pipefail
+          timeout --signal=KILL 240 qemu-system-aarch64 \
+            -M virt -cpu max -m 2048 -smp 2 -nographic -no-reboot \
+            -kernel qemu-out/Image \
+            -initrd qemu-out/initramfs.cpio.gz \
+            -append "console=ttyAMA0 rdinit=/init panic=1 loglevel=7" \
+            > qemu-console.log 2>&1 || true
+          echo "=== console tail ==="
+          tail -n 120 qemu-console.log
+
+      - name: Check module load results
+        run: |
+          set -uo pipefail
+          fail=0
+          # Serial output is CRLF, so $line ends with \r; strip it before comparing.
+          # The serial console is CRLF, so strip the trailing \r before comparing.
+          if ! grep -aq QEMU_SMOKE_DONE qemu-console.log; then
+            echo "::error::内核没有走到 QEMU_SMOKE_DONE（panic 或控制台不可用）/ the kernel never reached QEMU_SMOKE_DONE (panic or no console)"
+            fail=1
+          fi
+          # Required: core modules that load on every KMI.
+          # Required: the core modules that load on every KMI.
+          for m in droidspaces_core; do
+            # Kernel logs get interleaved with init's output, so look at the RESULT line and the two after it
+            # instead of requiring rc=0 ok on the RESULT line itself.
+            # Kernel log output interleaves with the init's multi-part line,
+            # so look at the RESULT line plus the next two.
+            # The window ends at the next RESULT line: a later module's rc=0 ok must not count for this one.
+            # The window stops at the next RESULT line: the following module's
+            # "rc=0 ok" must not vouch for this one.
+            line=$(grep -aA3 -E "RESULT [0-9]+-${m}-" qemu-console.log | head -4 | tr -d '\r' \
+              | awk 'NR > 1 && /^RESULT/ { exit } { print }')
+            echo "$m: $(echo "$line" | head -1)"
+            echo "$line" | grep -q "rc=0 ok" || { echo "::error::$m 没有加载 / did not load"; fail=1; }
+          done
+          # Recorded only: depends on kernel config or vendor symbols (vkms needs drm, mali_nsfix needs
+          # the vendor kbase); their absence on QEMU's GKI kernel is not a regression. The components in droidspaces_core
+          # (pids/cpu/uart_guard/devtmpfs/ip6nat/macvlan) degrade independently; the module loading
+          # does not mean every component initialised.
+          # Informational only: these depend on kernel configuration or vendor
+          # symbols, so a miss in QEMU is not a regression. Components inside
+          # droidspaces_core degrade independently.
+          for m in vkms mali_nsfix; do
+            grep -aE "RESULT [0-9]+-${m}-" qemu-console.log | head -1 | tr -d '\r' || true
+          done
+          exit $fail
+
+      - name: Extract kprobe coverage
+        run: |
+          set -uo pipefail
+          grep -aE 'KPROBE' qemu-console.log | tr -d '\r' > kprobe-coverage.txt || true
+          cat kprobe-coverage.txt
+          if ! grep -qE 'KPROBE summary total=[1-9]' kprobe-coverage.txt; then
+            echo "::error::探针没有产出覆盖数据 / the probe produced no coverage data"
+            exit 1
+          fi
+          # hk_resolve_data must resolve data symbols on every KMI
+          if ! grep -qE 'KPROBE-DATA init_task=[1-9a-f][0-9a-f]+ cgroup_subsys=[1-9a-f][0-9a-f]+' kprobe-coverage.txt; then
+            echo "::error::hk_resolve_data 没有解析出数据符号 / hk_resolve_data resolved no data symbol"
+            exit 1
+          fi
+          # sym_addrs= must be consulted before the probe-based paths
+          if ! grep -qE 'KPROBE-EARLY hk_fixture_symbol=ffff0000000abcde' kprobe-coverage.txt; then
+            echo "::error::安装期符号表没有生效 / the install-time symbol table was not used"
+            exit 1
+          fi
+          # the decode fallback must find a data object from a function's code
+          if ! grep -qE 'KPROBE-SCAN .*OK' kprobe-coverage.txt; then
+            echo "::error::指令解码兜底没有找到数据符号 / the decode fallback found no data symbol"
+            exit 1
+          fi
+
+      - name: Extract ABI coverage
+        run: |
+          set -uo pipefail
+          grep -aE 'ABI-(BTF|FALLBACK|OFFSET)' qemu-console.log | tr -d '\r' > abi-coverage.txt || true
+          cat abi-coverage.txt
+          if grep -q 'ABI-BTF btf=absent' abi-coverage.txt; then
+            # The kernel has no BTF: the static fallback table is the only source, so it must be complete with zero wrong values.
+            # No BTF in this kernel: the static table is the only source, so
+            # it must be complete and free of wrong values.
+            if ! grep -qE 'ABI-FALLBACK kmi=[^ ]+ summary checked=[1-9][0-9]* match=[1-9][0-9]* mismatch=0 missing=0' abi-coverage.txt; then
+              echo "::error::无 BTF 且静态回退表不完整 / no BTF and the fallback table is incomplete"
+              exit 1
+            fi
+          else
+            # Values parsed from BTF on the device must match the DDK's compile-time offsetof.
+            # The in-kernel BTF values must equal the DDK compile-time offsets.
+            if ! grep -qE 'ABI-BTF summary checked=[1-9][0-9]* match=[1-9][0-9]* mismatch=0 missing=0' abi-coverage.txt; then
+              echo "::error::ABI 探针结果不一致 / the ABI probe reported a mismatch"
+              exit 1
+            fi
+            # The static fallback table is only a backstop: BTF is authoritative; missing entries are fine, wrong values are not.
+            # The static table is a fallback only: with BTF authoritative,
+            # missing entries are fine but wrong ones are not.
+            if grep -q 'ABI-FALLBACK kmi=' abi-coverage.txt &&
+               ! grep -qE 'ABI-FALLBACK kmi=[^ ]+ summary checked=[1-9][0-9]* match=[0-9]+ mismatch=0' abi-coverage.txt; then
+              echo "::error::静态回退表与编译期偏移不一致 / the fallback table drifted"
+              exit 1
+            fi
+          fi
+
+      - name: Upload console log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-console-${{ matrix.kmi }}
+          path: |
+            qemu-console.log
+            kprobe-coverage.txt
+            abi-coverage.txt
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------
+  # Cross-KMI test: compile the modules with the cross_from DDK, rewrite to this vermagic and drop
+  # __versions, then load into this KMI's kernel. This is the first real check of the single-binary
+  # goal: the code was compiled against different headers and relies on ds_abi self-checks at runtime.
+  #
+  # Cross-KMI trial: build with cross_from's DDK, retarget to this KMI's
+  # vermagic (and drop __versions), then load them in this KMI's kernel. It
+  # is the first real test of the single-binary target: the code was built
+  # against another KMI's headers and relies on the ds_abi self-check.
+  # ---------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # tests/vm functional suite
+  #
+  # Reuses the Image and droidspaces_core already built above, boots them in a
+  # Debian container and runs the namespace / IPC / mqueue / pid tests.
+  # ---------------------------------------------------------------------------
+  vm-tests:
+    name: Functional VM tests (${{ matrix.kmi }})
+    needs: [prepare, build-image]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download boot inputs
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-${{ matrix.kmi }}
+          path: qemu-out
+
+      - name: Run tests/vm
+        run: |
+          set -euo pipefail
+          DS_VM_KERNEL=qemu-out/Image \
+          DS_VM_MODULE=qemu-out/droidspaces_core-${{ matrix.kmi }}.ko \
+          DS_VM_LOG_DIR=out/vm \
+          DS_VM_MODULE_PARAMS='${{ inputs.module_params }}' \
+          sh tests/vm/run.sh
+
+      - name: Upload VM log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vm-log-${{ matrix.kmi }}
+          path: out/vm/
+          if-no-files-found: warn
+
+  build-cross:
+    name: Build ${{ inputs.cross_from }} modules, retarget to ${{ needs.prepare.outputs.first }}
+    needs: [prepare, build-image]
+    if: ${{ inputs.cross_from != '' }}
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ inputs.cross_from }}-${{ inputs.ddk_release }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Compile modules for the source KMI
+        run: |
+          set -uo pipefail
+          KMI="${{ inputs.cross_from }}"
+          KDIR="/opt/ddk/kdir/$KMI"
+          test -d "$KDIR" || { echo "::error::DDK 目录不存在 / DDK dir missing: $KDIR"; exit 1; }
+          bash "$GITHUB_WORKSPACE/scripts/build_modules.sh" \
+            "$KMI" "$KDIR" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/out"
+
+      - name: Download the target KMI's boot inputs
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-${{ needs.prepare.outputs.first }}
+          path: qemu-out
+
+      - name: Retarget to the target vermagic
+        run: |
+          set -euxo pipefail
+          VERMAGIC=$(python3 "$GITHUB_WORKSPACE/tools/rewrite_ko.py" --print qemu-out/vermagic-ref.ko \
+            | sed -n 's/^vermagic  *//p')
+          test -n "$VERMAGIC"
+          echo ">>> target vermagic: $VERMAGIC"
+          python3 "$GITHUB_WORKSPACE/tools/make_single_binary.py" \
+            --src-dir out --vermagic "$VERMAGIC" --drop-modversions --out cross-out
+
+      - name: Stage the cross modules
+        run: |
+          set -euxo pipefail
+          MODS="$GITHUB_WORKSPACE/cross-mods"
+          rm -rf "$MODS" && mkdir -p "$MODS"
+          i=0
+          for f in "$GITHUB_WORKSPACE"/cross-out/*.ko; do
+            n=$(basename "$f")
+            case "$n" in
+              droidspaces_core-*) p=02 ;;
+              vkms-*)           p=08 ;;
+              mali_nsfix-*)     p=09 ;;
+              *)                i=$((i + 1)); p="9$i" ;;
+            esac
+            cp "$f" "$MODS/$p-$n"
+          done
+          ls -la "$MODS"
+
+      - name: Build the cross initramfs
+        run: |
+          set -euxo pipefail
+          python3 "$GITHUB_WORKSPACE/scripts/mk_qemu_initramfs.py" \
+            --init "$GITHUB_WORKSPACE/qemu-out/init" \
+            --mods "$GITHUB_WORKSPACE/cross-mods" \
+            --out "$GITHUB_WORKSPACE/qemu-out/initramfs-cross.cpio.gz"
+
+      - name: Upload cross boot inputs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-cross-${{ needs.prepare.outputs.first }}
+          path: |
+            qemu-out/initramfs-cross.cpio.gz
+            cross-out/
+          if-no-files-found: warn
+
+  boot-cross:
+    name: Boot the cross-KMI modules under QEMU
+    needs: [prepare, build-image, build-cross]
+    if: ${{ inputs.cross_from != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download boot inputs
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-${{ needs.prepare.outputs.first }}
+          path: qemu-out
+
+      - name: Download cross boot inputs
+        uses: actions/download-artifact@v8
+        with:
+          name: qemu-cross-${{ needs.prepare.outputs.first }}
+          path: cross
+
+      - name: Install QEMU
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-arm
+
+      - name: Boot
+        run: |
+          set -uo pipefail
+          # download-artifact keeps the upload's relative paths, so the file may be under cross/qemu-out/.
+          # download-artifact keeps the uploaded relative path, so the file
+          # may sit under cross/qemu-out/.
+          INITRD=$(find cross -name initramfs-cross.cpio.gz | head -1)
+          test -n "$INITRD"
+          echo ">>> cross initramfs: $INITRD"
+          cp "$INITRD" qemu-out/initramfs.cpio.gz
+          timeout --signal=KILL 240 qemu-system-aarch64 \
+            -M virt -cpu max -m 2048 -smp 2 -nographic -no-reboot \
+            -kernel qemu-out/Image \
+            -initrd qemu-out/initramfs.cpio.gz \
+            -append "console=ttyAMA0 rdinit=/init panic=1 loglevel=7" \
+            > qemu-cross-console.log 2>&1 || true
+          echo "=== console tail ==="
+          tail -n 160 qemu-cross-console.log
+
+      - name: Report module load results
+        run: |
+          set -uo pipefail
+          grep -aE 'RESULT|KPROBE|ABI-' qemu-cross-console.log | tr -d '\r' | head -60 || true
+          fail=0
+          if ! grep -aq QEMU_SMOKE_DONE qemu-cross-console.log; then
+            echo "::error::跨 KMI 启动没有走到 QEMU_SMOKE_DONE / the cross-KMI boot never finished"
+            fail=1
+          fi
+          # QEMU_SMOKE_DONE only means the script finished; the core module must actually load.
+          # QEMU_SMOKE_DONE only means the script ran; the core modules must load.
+          for m in droidspaces_core; do
+            line=$(grep -aA2 -E "RESULT [0-9]+-${m}-" qemu-cross-console.log | head -3 | tr -d '\r' \
+              | awk 'NR > 1 && /^RESULT/ { exit } { print }')
+            echo "$m: $(echo "$line" | head -1)"
+            echo "$line" | grep -q "rc=0 ok" || { echo "::error::$m 没有加载 / did not load"; fail=1; }
+          done
+          exit $fail
+
+      - name: Upload console log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qemu-cross-console-${{ needs.prepare.outputs.first }}
+          path: qemu-cross-console.log
+          if-no-files-found: warn

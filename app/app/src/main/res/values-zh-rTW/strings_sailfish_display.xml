@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sfos_shortcut_display_settings">顯示設定</string>
+    <string name="sfos_shortcut_display_settings_long">旗魚顯示與手勢設定</string>
+
+    <string name="sfos_display_title">旗魚顯示與手勢設定</string>
+    <string name="sfos_display_subtitle">挖孔安全區、側滑返回切換器比例、原生 FPS 浮窗與回饋</string>
+
+    <string name="sfos_section_framing">畫面適配與安全區</string>
+    <string name="sfos_toggle_fullscreen">全螢幕顯示（啟用旗魚原生挖孔與圓角避讓）</string>
+    <string name="sfos_toggle_avoid_top">避開頂部狀態列和鏡頭挖孔</string>
+    <string name="sfos_toggle_avoid_bottom">避開底部手勢導覽列</string>
+    <string name="sfos_toggle_square_corners">直角裁切模式（依圓角半徑縮進避免裁切）</string>
+    <string name="sfos_toggle_sync_dconf">即時向 Sailfish Silica 同步挖孔與圓角 dconf</string>
+
+    <string name="sfos_section_gestures">側滑返回攔截與旗魚工作切換器</string>
+    <string name="sfos_toggle_block_back">攔截左右邊緣中間區域系統返回手勢</string>
+    <string name="sfos_toggle_edge_switcher">攔截區內側滑返回最小化至旗魚首頁切換器</string>
+    <string name="sfos_gesture_ratio_fmt">左右攔截比例：中間 %1$d%%（上下各留 %2$d%% Android 返回）</string>
+    <string name="sfos_gesture_ratio_full" formatted="false">左右攔截比例：100%（左右全高攔截）</string>
+    <string name="sfos_gesture_ratio_off">左右攔截比例：已關閉（使用 Android 系統返回）</string>
+    <string name="sfos_gesture_legend">■ 青色：旗魚側滑攔截區（可拖動滑桿或上下拖動圖示調整）   ■ 琥珀色：Android 系統手勢區</string>
+    <string name="sfos_preview_canvas_middle">左右中間 %1$d%%</string>
+    <string name="sfos_preview_canvas_sub">旗魚切換器攔截區</string>
+    <string name="sfos_preview_canvas_reserve">上下各留 %1$d%%</string>
+    <string name="sfos_preview_canvas_full">左右全高攔截</string>
+    <string name="sfos_preview_canvas_off_title">已關閉側滑攔截</string>
+    <string name="sfos_preview_canvas_off_sub">左右邊緣使用系統返回</string>
+    <string name="sfos_viewport_preview_fmt">渲染尺寸預覽：%1$d × %2$d 像素（縮放 %3$.2fx • %4$s）</string>
+
+    <string name="sfos_section_system">Lipstick 浮窗與硬體互動</string>
+    <string name="sfos_toggle_fps_hud">原生 Lipstick FPS 幀率浮窗</string>
+    <string name="sfos_toggle_fps_hud_desc">即時開關 Sailfish Silica 內建幀率顯示</string>
+    <string name="sfos_toggle_auto_rotate">螢幕自動旋轉</string>
+    <string name="sfos_toggle_haptics">震動與觸覺回饋</string>
+    <string name="sfos_toggle_brightness_sync">與旗魚同步螢幕亮度</string>
+    <string name="sfos_toggle_clipboard_sync">取得焦點時自動同步剪貼簿</string>
+
+    <string name="sfos_btn_save">儲存並套用</string>
+    <string name="sfos_btn_reset">恢復預設</string>
+    <string name="sfos_saved_toast">顯示設定已儲存並套用。</string>
+    <string name="sfos_saved_restart_toast">設定已儲存，幾何與參數已同步至旗魚。</string>
+    <string name="sfos_save_failed_toast">儲存失敗，請重試。</string>
+
+    <string name="sfos_settings_cutout_header">Sailfish 挖孔螢幕 / 圓角 / 安全區適配</string>
+    <string name="sfos_mode_fullscreen_cutout">全螢幕 + Silica 原生挖孔/圓角避讓（建議）</string>
+    <string name="sfos_mode_avoid_top">避開頂部挖孔（頂部 OLED 黑邊）</string>
+    <string name="sfos_mode_avoid_bottom">避開底部手勢列（底部 OLED 黑邊）</string>
+    <string name="sfos_mode_avoid_both">上下全避讓（規整直角畫面）</string>
+    <string name="sfos_settings_square_corners">直角裁切模式（依四角圓角半徑自動縮進，避免內容被圓角裁切）</string>
+    <string name="sfos_settings_sync_dconf">即時向 Sailfish Silica 同步挖孔與圓角 dconf</string>
+    <string name="sfos_settings_block_back">封鎖側邊系統返回手勢（防止旗魚邊緣滑動誤觸）</string>
+
+    <string name="sfos_launcher_title">Sailfish OS 5.2 • Droidspaces</string>
+    <string name="sfos_launcher_subtitle">KernelSU Root • 強化型 SCT/Inline 核心模組 • Anland V3 零拷貝顯示</string>
+    <string name="sfos_launcher_lkm_header">強化型核心模組 (droidspaces_core.ko)</string>
+    <string name="sfos_launcher_lkm_checking_detail">正在檢查核心模組與 kCFI 狀態…</string>
+    <string name="sfos_launcher_sfos_header">Sailfish OS 5.2 容器 (systemd PID 1)</string>
+    <string name="sfos_launcher_sfos_checking_detail">正在探測 Droidspaces 容器與 Anland V3 通道…</string>
+    <string name="sfos_launcher_badge_checking">檢查中</string>
+    <string name="sfos_launcher_badge_no_root">無 ROOT</string>
+    <string name="sfos_launcher_badge_unavailable">無法使用</string>
+    <string name="sfos_launcher_badge_lkm_active">已啟用 • kCFI</string>
+    <string name="sfos_launcher_badge_lkm_not_loaded">未載入</string>
+    <string name="sfos_launcher_badge_running_lipstick">執行中 • LIPSTICK</string>
+    <string name="sfos_launcher_badge_booting">啟動中</string>
+    <string name="sfos_launcher_badge_stopped">已停止</string>
+    <string name="sfos_launcher_badge_no_rootfs">無系統映像</string>
+    <string name="sfos_launcher_btn_start_enter">啟動並進入 Sailfish OS</string>
+    <string name="sfos_launcher_btn_enter_fullscreen">進入 Sailfish OS 全螢幕桌面</string>
+    <string name="sfos_launcher_btn_enter_display">進入畫面</string>
+    <string name="sfos_launcher_btn_stop">停止容器</string>
+    <string name="sfos_launcher_btn_load_lkm">載入模組 / 自檢</string>
+    <string name="sfos_launcher_btn_self_test">執行基準測試</string>
+    <string name="sfos_launcher_btn_display_settings">顯示與手勢</string>
+    <string name="sfos_launcher_btn_anland_prefs">Anland 選項</string>
+    <string name="sfos_launcher_console_header">Root 狀態與基準測試主控台</string>
+    <string name="sfos_launcher_console_ready">就緒。點擊「啟動並進入 Sailfish OS」或「執行基準測試」。\n</string>
+    <string name="sfos_launcher_act_booting">正在啟動 Sailfish OS 5.2…</string>
+    <string name="sfos_launcher_act_stopping">正在停止 Sailfish OS…</string>
+    <string name="sfos_launcher_act_loading_lkm">正在載入強化型 LKM 並檢查…</string>
+    <string name="sfos_launcher_act_running_bench">正在執行 LKM 功能與延遲基準測試…</string>
+    <string name="sfos_launcher_toast_sock_not_ready">Anland socket 尚未就緒 — 請查看日誌</string>
+    <string name="sfos_launcher_toast_not_running">容器尚未執行</string>
+    <string name="sfos_launcher_no_root_detail">Root 權限檢查失敗（請在 KernelSU/Magisk 中授予權限）。</string>
+    <string name="sfos_launcher_lkm_active_fmt">核心：%1$s\nHooks：sys_call_table=%2$d | inline=%3$d | kprobe=%4$d\n嚴格 kCFI 完整保留（零 hk_cfi_bypass）</string>
+    <string name="sfos_launcher_lkm_unloaded_fmt">核心：%1$s\n請點擊「載入模組 / 自檢」或「啟動並進入 Sailfish OS」。</string>
+    <string name="sfos_launcher_sfos_running_fmt">PID 1 (systemd)：%1$s | 橋接：%2$s | Lipstick：%3$s\nGPU / 顯示：%4$s\nAnland V3 socket：%5$s</string>
+    <string name="sfos_launcher_state_up">正常</string>
+    <string name="sfos_launcher_state_starting">啟動中</string>
+    <string name="sfos_launcher_state_pending">(等待中)</string>
+    <string name="sfos_launcher_sfos_ready_detail">Sailfish OS 5.2.0.22 rootfs 已就緒，點擊啟動即可進入。</string>
+    <string name="sfos_launcher_sfos_missing_detail">找不到 rootfs：/data/local/Droidspaces/Containers/sailfish/rootfs</string>
+    <string name="sfos_socket_invalid_toast">已拒絕不受信任的 socket 路徑</string>
+</resources>

@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sfos_shortcut_display_settings">Ajustes de pantalla</string>
+    <string name="sfos_shortcut_display_settings_long">Pantalla y gestos de Sailfish</string>
+
+    <string name="sfos_display_title">Pantalla y gestos de Sailfish</string>
+    <string name="sfos_display_subtitle">Zona segura de muesca, gesto lateral al selector, FPS y respuesta háptica</string>
+
+    <string name="sfos_section_framing">Encuadre y área segura</string>
+    <string name="sfos_toggle_fullscreen">Lienzo a pantalla completa de borde a borde</string>
+    <string name="sfos_toggle_avoid_top">Evitar muesca superior y barra de estado</string>
+    <string name="sfos_toggle_avoid_bottom">Evitar barra de navegación inferior</string>
+    <string name="sfos_toggle_square_corners">Recortar esquinas redondeadas</string>
+    <string name="sfos_toggle_sync_dconf">Sincronizar muesca y esquinas con Silica</string>
+
+    <string name="sfos_section_gestures">Gesto atrás lateral y selector de Sailfish</string>
+    <string name="sfos_toggle_block_back">Interceptar gestos atrás en bordes izquierdo y derecho</string>
+    <string name="sfos_toggle_edge_switcher">El gesto atrás minimiza al selector de Sailfish</string>
+    <string name="sfos_gesture_ratio_fmt">Proporción interceptada: centro %1$d%% (%2$d%% arriba/abajo Atrás de Android)</string>
+    <string name="sfos_gesture_ratio_full" formatted="false">Proporción interceptada: 100% (altura completa)</string>
+    <string name="sfos_gesture_ratio_off">Exclusión lateral: desactivada (Atrás estándar de Android)</string>
+    <string name="sfos_gesture_legend">■ Cian: zona del selector de Sailfish (arrastra la barra o la vista previa)   ■ Ámbar: gestos del sistema Android</string>
+    <string name="sfos_preview_canvas_middle">Centro %1$d%%</string>
+    <string name="sfos_preview_canvas_sub">Zona del selector Sailfish</string>
+    <string name="sfos_preview_canvas_reserve">%1$d%% arriba/abajo</string>
+    <string name="sfos_preview_canvas_full">Altura completa</string>
+    <string name="sfos_preview_canvas_off_title">Intercepción desactivada</string>
+    <string name="sfos_preview_canvas_off_sub">Atrás de Android activo</string>
+    <string name="sfos_viewport_preview_fmt">Vista previa: %1$d × %2$d px (escala %3$.2fx • %4$s)</string>
+
+    <string name="sfos_section_system">Superposición de Lipstick y hardware</string>
+    <string name="sfos_toggle_fps_hud">Contador de FPS nativo de Lipstick</string>
+    <string name="sfos_toggle_fps_hud_desc">Activa o desactiva en vivo el contador de FPS integrado de Silica</string>
+    <string name="sfos_toggle_auto_rotate">Rotación automática</string>
+    <string name="sfos_toggle_haptics">Vibración y respuesta háptica</string>
+    <string name="sfos_toggle_brightness_sync">Sincronizar brillo de pantalla con Sailfish</string>
+    <string name="sfos_toggle_clipboard_sync">Sincronizar portapapeles al enfocar la ventana</string>
+
+    <string name="sfos_btn_save">Guardar y aplicar</string>
+    <string name="sfos_btn_reset">Restablecer</string>
+    <string name="sfos_saved_toast">Ajustes de pantalla guardados y aplicados.</string>
+    <string name="sfos_saved_restart_toast">Guardado. Geometría sincronizada con Sailfish.</string>
+    <string name="sfos_save_failed_toast">No se pudieron guardar los ajustes.</string>
+
+    <string name="sfos_settings_cutout_header">Muesca / esquinas redondeadas / área segura de Sailfish</string>
+    <string name="sfos_mode_fullscreen_cutout">Pantalla completa + área segura nativa de Silica (recomendado)</string>
+    <string name="sfos_mode_avoid_top">Evitar muesca superior (franja negra OLED superior)</string>
+    <string name="sfos_mode_avoid_bottom">Evitar barra inferior (franja negra OLED inferior)</string>
+    <string name="sfos_mode_avoid_both">Evitar arriba y abajo (marco rectangular)</string>
+    <string name="sfos_settings_square_corners">Esquinas rectas (margen según radio de esquina para evitar recortes)</string>
+    <string name="sfos_settings_sync_dconf">Sincronizar geometría de muesca y esquinas con dconf de Silica</string>
+    <string name="sfos_settings_block_back">Bloquear gesto atrás lateral de Android (proteger gestos de Sailfish)</string>
+
+    <string name="sfos_launcher_title">Sailfish OS 5.2 • Droidspaces</string>
+    <string name="sfos_launcher_subtitle">KernelSU Root • LKM reforzado SCT/Inline • Anland V3 sin copias</string>
+    <string name="sfos_launcher_lkm_header">Módulo del kernel reforzado (droidspaces_core.ko)</string>
+    <string name="sfos_launcher_lkm_checking_detail">Comprobando módulo del kernel y estado de kCFI…</string>
+    <string name="sfos_launcher_sfos_header">Contenedor Sailfish OS 5.2 (systemd PID 1)</string>
+    <string name="sfos_launcher_sfos_checking_detail">Sondeando contenedor Droidspaces y Anland V3…</string>
+    <string name="sfos_launcher_badge_checking">COMPROBANDO</string>
+    <string name="sfos_launcher_badge_no_root">SIN ROOT</string>
+    <string name="sfos_launcher_badge_unavailable">NO DISPONIBLE</string>
+    <string name="sfos_launcher_badge_lkm_active">ACTIVO • kCFI</string>
+    <string name="sfos_launcher_badge_lkm_not_loaded">NO CARGADO</string>
+    <string name="sfos_launcher_badge_running_lipstick">ACTIVO • LIPSTICK</string>
+    <string name="sfos_launcher_badge_booting">INICIANDO</string>
+    <string name="sfos_launcher_badge_stopped">DETENIDO</string>
+    <string name="sfos_launcher_badge_no_rootfs">SIN ROOTFS</string>
+    <string name="sfos_launcher_btn_start_enter">Iniciar y entrar en Sailfish OS</string>
+    <string name="sfos_launcher_btn_enter_fullscreen">Entrar en Sailfish OS a pantalla completa</string>
+    <string name="sfos_launcher_btn_enter_display">Entrar en pantalla</string>
+    <string name="sfos_launcher_btn_stop">Detener contenedor</string>
+    <string name="sfos_launcher_btn_load_lkm">Cargar LKM / Comprobar</string>
+    <string name="sfos_launcher_btn_self_test">Ejecutar autoprueba</string>
+    <string name="sfos_launcher_btn_display_settings">Pantalla y gestos</string>
+    <string name="sfos_launcher_btn_anland_prefs">Ajustes Anland</string>
+    <string name="sfos_launcher_console_header">Consola de telemetría Root y pruebas</string>
+    <string name="sfos_launcher_console_ready">Listo. Pulsa \'Iniciar y entrar en Sailfish OS\' o \'Ejecutar autoprueba\'.\n</string>
+    <string name="sfos_launcher_act_booting">Iniciando Sailfish OS 5.2…</string>
+    <string name="sfos_launcher_act_stopping">Deteniendo Sailfish OS…</string>
+    <string name="sfos_launcher_act_loading_lkm">Cargando LKM reforzado y comprobando…</string>
+    <string name="sfos_launcher_act_running_bench">Ejecutando prueba funcional y de latencia del LKM…</string>
+    <string name="sfos_launcher_toast_sock_not_ready">El socket de Anland no está listo — revisa el registro</string>
+    <string name="sfos_launcher_toast_not_running">El contenedor aún no está en ejecución</string>
+    <string name="sfos_launcher_no_root_detail">Falló la comprobación de root (concede permiso en KernelSU/Magisk).</string>
+    <string name="sfos_launcher_lkm_active_fmt">Kernel: %1$s\nHooks: sys_call_table=%2$d | inline=%3$d | kprobe=%4$d\nkCFI estricto intacto (cero hk_cfi_bypass)</string>
+    <string name="sfos_launcher_lkm_unloaded_fmt">Kernel: %1$s\nPulsa \'Cargar LKM / Comprobar\' o \'Iniciar y entrar en Sailfish OS\'.</string>
+    <string name="sfos_launcher_sfos_running_fmt">PID 1 (systemd): %1$s | Puente: %2$s | Lipstick: %3$s\nGPU / Pantalla: %4$s\nSocket Anland V3: %5$s</string>
+    <string name="sfos_launcher_state_up">ACTIVO</string>
+    <string name="sfos_launcher_state_starting">iniciando</string>
+    <string name="sfos_launcher_state_pending">(pendiente)</string>
+    <string name="sfos_launcher_sfos_ready_detail">Rootfs de Sailfish OS 5.2.0.22 listo. Pulsa Iniciar para arrancar.</string>
+    <string name="sfos_launcher_sfos_missing_detail">No se encontró rootfs en /data/local/Droidspaces/Containers/sailfish/rootfs</string>
+    <string name="sfos_socket_invalid_toast">Ruta de socket no confiable rechazada</string>
+</resources>

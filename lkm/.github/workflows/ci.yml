@@ -1,0 +1,108 @@
+name: Continuous Integration
+run-name: CI · ${{ github.ref_name }}
+
+# Continuous integration: on push and PR, verify that the code builds.
+# This workflow **never publishes anything**: no tag, no release, no
+# update.json change. Outputs are only kept as Actions artifacts for manual testing.
+# Real releases go through release.yml (tag triggered) and are pre-releases only.
+#
+# Continuous integration: verify that a push or PR still compiles.
+# This workflow **never publishes anything** - no tag, no release, no
+# update.json change. Its outputs stay as Actions artifacts for manual
+# download and test installs. Real releases go through release.yml
+# (triggered by a tag) and are pre-releases only.
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      kmis:
+        # KMIs to verify (comma separated). One is enough for daily testing.
+        # KMIs to verify (comma separated). One is enough for day-to-day tests.
+        description: '要验证的 KMI（逗号分隔）。日常测试编一个就够了 / KMIs to verify (comma separated); one is enough for daily tests'
+        required: false
+        type: string
+        default: 'android14-6.1'
+      full_matrix:
+        # Build all KMIs (default is one; only releases need the full set).
+        # Build every KMI (default builds one; the full matrix is for releases).
+        description: '构建全部 KMI（默认只编一个，发布才需要全量）/ Build the full KMI matrix (default: one KMI)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and verify
+    uses: ./.github/workflows/build.yml
+    with:
+      # CI is a quick "does this change still build" check, not a full pre-release regression.
+      # Only one KMI by default: the image pull is a fixed cost per build (about 54s measured),
+      # 7 KMIs pay it 7 times, while the critical path depends only on the slowest one,
+      # so the full set does not give results sooner, it just burns runner minutes.
+      # Tick full_matrix or list kmis when you need everything.
+      # Do not use '' as the sentinel: an empty string is falsy in GitHub expressions, so
+      # `true && '' || X` evaluates to X, and the full switch silently failed this way.
+      #
+      # CI is the fast "does this still compile" check, not a pre-release
+      # regression. One KMI by default: pulling the DDK image is a fixed
+      # cost per build (~54s measured), seven KMIs pay it seven times, and
+      # the critical path is the slowest one - the full matrix finishes no
+      # earlier, it just burns more runner minutes. Tick full_matrix or set
+      # kmis when you need everything. Never use '' as a sentinel: the empty
+      # string is falsy in GitHub expressions, so `true && '' || X` evaluates
+      # to X - that is exactly how the full-matrix switch silently failed.
+      kmis: ${{ inputs.full_matrix && 'all' || (inputs.kmis || 'android14-6.1') }}
+      # CI does not package modules; only ko-* artifacts are kept.
+      # CI does not package modules; only ko-* artifacts are produced.
+      package: false
+
+  # Summarise once so the PR shows which .ko each KMI produced.
+  # Aggregate once so a PR shows at a glance which .ko each KMI produced.
+  summarize:
+    name: Summarize artifacts
+    needs: [build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ko-*
+          path: ko-all
+          merge-multiple: true
+
+      - name: Write run summary
+        run: |
+          set -euo pipefail
+          echo "### Build artifacts" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          if compgen -G "ko-all/*.ko" > /dev/null; then
+            echo "| Module | KMI | Size | vermagic |" >> "$GITHUB_STEP_SUMMARY"
+            echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+            for f in ko-all/*.ko; do
+              n=$(basename "$f" .ko)
+              mod=${n%-android*}
+              kmi=${n#*-}
+              vm=$(grep -ao 'vermagic=[^ ]*' "$f" | head -1 | sed 's/vermagic=//')
+              sz=$(du -h "$f" | cut -f1)
+              echo "| \`$mod\` | \`$kmi\` | $sz | \`$vm\` |" >> "$GITHUB_STEP_SUMMARY"
+            done
+          else
+            echo "No \`.ko\` artifacts were produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo "See the run artifacts. CI never publishes; releases are cut from a tag via \`release.yml\`." >> "$GITHUB_STEP_SUMMARY"

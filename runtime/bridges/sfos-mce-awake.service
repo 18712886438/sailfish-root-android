@@ -1,0 +1,18 @@
+[Unit]
+Description=Sailfish OS MCE Display Keep-Awake & Tklock Unlocker
+Requires=dbus.service
+Wants=mce.service
+After=dbus.service mce.service
+ConditionFileIsExecutable=/usr/local/bin/sfos-mce-awake
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/sfos-mce-awake
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target graphical.target

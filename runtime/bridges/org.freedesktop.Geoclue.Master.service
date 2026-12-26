@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.Geoclue.Master
+Exec=/usr/bin/sg privileged -c "exec /usr/local/bin/sfos-geoclue-bridge"
+SystemdService=sfos-geoclue.service

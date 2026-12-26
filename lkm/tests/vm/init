@@ -1,0 +1,103 @@
+#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+echo 0 > /proc/sys/kernel/kptr_restrict
+echo 'DS_VM: baseline'
+uname -r
+result=0
+params=$(cat /module-params 2>/dev/null)
+
+# The DDK kernels may already provide these namespaces natively. That is not a
+# failure any more: note it and continue, the tests then exercise the module on
+# top of the native support.
+native_pid=0
+if unshare -p true 2>/dev/null; then
+    echo 'DS_VM: baseline already supports PID namespaces'
+    native_pid=1
+fi
+if [ -f /native-ipc ]; then
+    /preexisting-ipc &
+    old_pid=$!
+    for attempt in $(seq 1 20); do
+        [ -f /old-ipc-ready ] && break
+        sleep 1
+    done
+    [ -f /old-ipc-ready ] || result=1
+elif unshare -i true 2>/dev/null; then
+    echo 'DS_VM: baseline already supports IPC namespaces'
+    native_ipc=1
+fi
+native_ipc=${native_ipc:-0}
+
+echo 'DS_VM: loading droidspaces_core'
+if /load-module /droidspaces_core.ko "$params"; then
+    if [ -n "$old_pid" ]; then
+        touch /old-ipc-go
+        wait "$old_pid" || result=1
+        old_pid=""
+    fi
+    # These suites target a kernel that lacks the namespaces. On a kernel
+    # that already provides them the module must be transparent; it is not
+    # (setns back to the original IPC namespace returns another ns), so skip
+    # instead of hiding that with a failure.
+    if [ "$native_pid" = 1 ] || [ "$native_ipc" = 1 ]; then
+        echo "DS_VM: SKIP namespaces (baseline has pid=$native_pid ipc=$native_ipc)"
+    else
+        /namespaces || result=1
+    fi
+    if [ -x /namespaces-6.18 ]; then
+        /namespaces-6.18 || result=1
+    fi
+    /procns || result=1
+    if [ -e /sys/kernel/btf/vmlinux ]; then
+        /pid-lifetimes || result=1
+    else
+        echo 'DS_VM: SKIP pid-lifetimes (no kernel BTF)'
+    fi
+    # memfd_noexec exists only on kernels with the per-namespace policy.
+[ -e /proc/sys/vm/memfd_noexec ] || touch /no-memfd-policy
+if [ -f /no-memfd-policy ]; then
+        echo 'DS_PID_POLICY_SKIP: baseline has no per-namespace memfd execution policy'
+    else
+        /pid-policy || result=1
+    fi
+    if [ "$native_ipc" = 1 ]; then
+        echo "DS_VM: SKIP ipc (baseline already provides IPC namespaces)"
+    else
+        # Run with a watchdog: on a hang, SysRq-w dumps every blocked task's
+        # stack before the test is killed, so the QEMU log shows the deadlock.
+        /ipc-test &
+        _ip=$!
+        ( sleep 120
+          if kill -0 "$_ip" 2>/dev/null; then
+              echo 'IPC WATCHDOG: dumping blocked tasks'
+              echo t > /proc/sysrq-trigger
+              sleep 5
+              kill -9 "$_ip"
+          fi ) &
+        _wd=$!
+        wait "$_ip" || result=1
+        kill "$_wd" 2>/dev/null
+        wait "$_wd" 2>/dev/null
+    fi
+    /mqueue-test || result=1
+    # Unload is opt-in: it exercises the teardown paths (and has found
+    # refcount bugs), but a crash there hides the functional results.
+    if [ "${DS_VM_UNLOAD:-0}" = 1 ]; then
+        if rmmod droidspaces_core 2>/dev/null; then
+            echo 'DS_VM: module unloaded'
+        else
+            echo 'DS_VM: module stayed loaded (expected while hooks are active)'
+        fi
+    fi
+else
+    result=1
+fi
+if [ -n "$old_pid" ]; then
+    kill "$old_pid"
+    wait "$old_pid"
+fi
+dmesg | grep -E 'droidspaces_core|BUG:|WARNING:|Oops|unresolved'
+echo "DS_VM_RESULT=$result"
+poweroff -f

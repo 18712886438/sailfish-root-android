@@ -1,0 +1,14 @@
+[Unit]
+Description=Sailfish OS ARM64 GPU Hardware Probe & ANGLE/Turnip/PanVK Self-Test
+DefaultDependencies=no
+After=local-fs.target
+Before=basic.target sfos-anland-bridge.service sfos-user-session.service user@100000.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/sfos-gpu-probe
+
+[Install]
+WantedBy=sysinit.target multi-user.target

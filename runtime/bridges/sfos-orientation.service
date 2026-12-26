@@ -1,0 +1,18 @@
+[Unit]
+Description=Sailfish OS Android Orientation & Sensorfw Bridge
+DefaultDependencies=no
+Requires=dbus.service
+After=local-fs.target dbus.socket dbus.service
+Before=basic.target mce.service user@100000.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=dbus
+BusName=com.nokia.SensorService
+User=root
+ExecStart=/usr/local/bin/sfos-orientation-bridge
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target graphical.target
