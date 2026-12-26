@@ -323,7 +323,7 @@ rm -rf "$BUILD_STAGE"
 # Record package inventory & glibc version
 chroot "$ROOT" rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' | sort > "$OUT/packages.tsv"
 echo "Installed $(wc -l < "$OUT/packages.tsv") Sailfish OS 5.2.0.22 packages"
-chroot "$ROOT" ldd --version | head -n 1
+chroot "$ROOT" ldd --version | sed -n '1p'
 
 # Configure defaultuser (UID/GID 100000) + Droidspaces unified GPU group (GID 786)
 chroot "$ROOT" /bin/bash -c '
